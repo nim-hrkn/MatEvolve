@@ -94,6 +94,12 @@ runs/<name>/
 ```
 runs/<name>/structure_translate/<sid>/{<sid>.txt, profile.json, rebuilt.cif, attempts.json, summary.json}
 runs/<name>/structure_translate/<sid>/{motif_summary.csv, xyz/*.xyz, xyz/index.json}    only with --xyz (scripts/motif_xyz.py)
+runs/<name>/structure_translate/run_conditions.json      code commit, model, settings, tolerances, commands run on the folder
+runs/<name>/structure_translate/{annotation_status.csv, motif_summary_all.csv}    scripts/collect_motif_results.py --root <folder>
+        xyz/index.json "occurrences": every matching site of every motif with its orbit, shell site numbers (0-based, CIF order)
+        and periodic images; profile.json meta.standardizer_notes: remarks the model appended after its last paragraph
+        structure-translate adds "fidelity" {structure_match, rmsd_A, cshm} to summary.json: the rebuilt structure against the
+        original over the whole cell (geometry.rmsd / geometry.cshm; CShM = Eq. S5 of the paper's SI S4.2, correspondence from StructureMatcher)
         --xyz also adds "xyz_coverage" {n_sites, centre, centre_or_shell, not_covered, motifs_without_xyz} to summary.json;
         motif_summary.csv has one row per motif cluster with its share of the cell (n_centre_sites, n_sites_in_clusters,
         n_sites_cell); the sites themselves are listed in xyz/index.json ("coverage")

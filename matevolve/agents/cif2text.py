@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from pymatgen.core import Structure
 
@@ -49,25 +49,53 @@ class Standardizer(Agent):
         # model sees the vocabulary it must draw its tags from.
         super().__init__(llm, system + "\n\n### motif_vocabulary.md\n\n" + vocabulary, temperature)
         self.user_template = load_prompt("standardizer/user.txt")
+        self.notes: List[str] = []          # notes the model appended in the calls of the last standardize()
 
     def _user_message(self, motifs: List[Motif]) -> str:
         head = self.user_template.split("## MOTIFS")[0] + "## MOTIFS\n\n"
         body = "\n".join(f"Motif #{m.motif_id}: {m.description_raw}" for m in motifs)
         return head + body
 
-    @staticmethod
-    def parse(reply: str) -> Dict[int, str]:
+    #: first words of a block the model appends after the last paragraph to comment on its own choices
+    _NOTE_START = re.compile(r"^\W*(notes?|remarks?|comments?|assumptions?|caveats?|explanations?|clarifications?)\b", re.I)
+
+    @classmethod
+    def split_notes(cls, body: str) -> Tuple[str, str]:
+        """(paragraph, notes): a trailing block that starts like a note is not part of the motif paragraph.
+
+        The prompt asks for one paragraph per motif and nothing else; some models add "Notes on choices ..."
+        after the last one.  Without this split the notes would become part of the last motif's description
+        and travel on to Text2CIF, the coverage judge and the motif grouping.
+        """
+        blocks = [b for b in re.split(r"\n\s*\n", body.strip()) if b.strip()]
+        for k in range(1, len(blocks)):
+            if cls._NOTE_START.match(blocks[k].strip()) or re.match(r"^\s*(-{3,}|\*{3,}|#{1,6}\s)", blocks[k]):
+                return "\n\n".join(blocks[:k]), "\n\n".join(blocks[k:]).strip()
+        return body, ""
+
+    @classmethod
+    def parse_with_notes(cls, reply: str) -> Tuple[Dict[int, str], str]:
+        """The paragraph of every motif, and the notes the model appended after the last one ("" if none)."""
         out: Dict[int, str] = {}
-        chunks = re.split(r"\n(?=\s*\**Motif #\d+)", "\n" + reply)
-        for chunk in chunks:
+        notes = ""
+        chunks = [c for c in re.split(r"\n(?=\s*\**Motif #\d+)", "\n" + reply)
+                  if re.match(r"^\s*\**Motif #\d+", c.strip())]
+        for k, chunk in enumerate(chunks):
             m = re.match(r"^\s*\**Motif #(\d+)\**[\s:\-\u2013\u2014]+(.+)$", chunk.strip(), re.S)
             if not m:
                 continue
             idx = int(m.group(1))
-            body = re.sub(r"\s*\n\s*", " ", m.group(2)).strip()
+            text = m.group(2)
+            if k == len(chunks) - 1:
+                text, notes = cls.split_notes(text)
+            body = re.sub(r"\s*\n\s*", " ", text).strip()
             if body:
                 out[idx] = body
-        return out
+        return out, notes
+
+    @classmethod
+    def parse(cls, reply: str) -> Dict[int, str]:
+        return cls.parse_with_notes(reply)[0]
 
     def standardize(self, motifs: List[Motif], retries: int = STANDARDIZER_RETRIES) -> List[Motif]:
         """Fill ``description_standardized`` of every motif; motifs the model skipped are asked again.
@@ -75,11 +103,16 @@ class Standardizer(Agent):
         Raises :class:`StandardizationError` if paragraphs are still missing after
         the retries: a profile must never carry raw text into the round trip.
         """
+        self.notes = []
         for start in range(0, len(motifs), STANDARDIZER_BATCH):
             pending = motifs[start : start + STANDARDIZER_BATCH]
             for attempt in range(retries + 1):
                 reply = self.call(self.messages(self._user_message(pending)))
-                parsed = self.parse(reply)
+                parsed, notes = self.parse_with_notes(reply)
+                if notes:
+                    self.notes.append(notes)
+                    log.warning("standardizer appended %d characters of notes after the last motif; they are kept in "
+                                "profile.meta['standardizer_notes'], not in the motif description", len(notes))
                 for m in pending:
                     if m.motif_id in parsed:
                         m.description_standardized = parsed[m.motif_id]
@@ -153,5 +186,8 @@ class CIF2Text(Agent):
             hard_magnet_assessment={k: str(v) for k, v in (obj.get("hard_magnet_assessment") or {}).items()},
             meta={"n_sites": len(structure)},
         )
+        if self.standardizer is not None and self.standardizer.notes:
+            # the model's own remarks on its choices: kept with the profile, never part of a motif description or a prompt
+            profile.meta["standardizer_notes"] = list(self.standardizer.notes)
         return profile
 

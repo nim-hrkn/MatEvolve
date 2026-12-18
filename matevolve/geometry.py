@@ -245,6 +245,43 @@ def rmsd(s1: Structure, s2: Structure, tolerances: Optional[Dict[str, float]] = 
     return float(res[0] * (s1.volume / len(s1)) ** (1 / 3))
 
 
+def cshm(s1: Structure, s2: Structure, tolerances: Optional[Dict[str, float]] = None) -> Optional[float]:
+    """Continuous shape measure (0-100) of ``s2`` relative to ``s1`` over the whole cell, or None.
+
+    Eq. (S5) of the paper's Supplementary Information S4.2:
+    ``S = 100 min sum_i |q_i - p_i|^2 / sum_i |q_i - q_0|^2`` with ``q_i`` the atoms of the reference ``s1``,
+    ``p_i`` those of ``s2``, ``q_0`` the centroid of the reference, minimized over translation, rotation (proper
+    or improper, as StructureMatcher does not distinguish mirror images) and uniform scaling (closed form).
+
+    The atom correspondence is not searched here: it is the one pymatgen's StructureMatcher finds for the
+    periodic structures (as for :func:`rmsd`), and each atom of ``s2`` is taken at its periodic image nearest
+    to its partner, so the point set is the cell of ``s1`` as given.  The paper computed the values with SHAPE
+    and cosymlib, which also minimize over the correspondence; small differences are therefore possible.
+    None if no correspondence is found or the cells hold different numbers of atoms.
+    """
+    tol = tolerances or RMSD_TOLERANCES
+    try:
+        sm = StructureMatcher(primitive_cell=False, scale=True, attempt_supercell=False, **tol)
+        s2l = sm.get_s2_like_s1(s1, s2)
+    except Exception:
+        return None
+    if s2l is None or len(s2l) != len(s1) or any(x.species != y.species for x, y in zip(s1, s2l)):
+        return None
+    # s2l: s2 in the basis of s1, sites in the order of s1, translated onto it, each atom in the cell of its partner
+    f1 = np.asarray(s1.frac_coords)
+    df = np.asarray(s2l.frac_coords) - f1
+    df -= np.round(df)                                  # the image of each atom nearest to its partner
+    q = np.asarray(s1.cart_coords, dtype=float)
+    p = (f1 + df) @ s2l.lattice.matrix
+    q = q - q.mean(axis=0)
+    p = p - p.mean(axis=0)
+    qq, pp = float((q * q).sum()), float((p * p).sum())
+    if qq <= 0 or pp <= 0:
+        return None
+    sv = np.linalg.svd(p.T @ q, compute_uv=False)       # rotations and reflections: a crystal and its mirror image
+    return float(max(0.0, 100.0 * (1.0 - sv.sum() ** 2 / (qq * pp))))
+
+
 # ---------------------------------------------------------------------------
 # post-processing of a valid Text2CIF structure
 # ---------------------------------------------------------------------------

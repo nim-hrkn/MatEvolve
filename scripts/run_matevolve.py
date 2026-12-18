@@ -55,9 +55,10 @@ Your own initial database:
 
 The translators on their own (no database needed):
 
-    structure-translate --cif FILE_OR_DIR   Structure Translate: CIF -> motif profile (+ rebuilt CIF; StructureMatcher verdict and RMSD
-                                            of the rebuilt structure at ltol 0.3 / stol 0.5 / 10 deg are printed)
-                                            --xyz [csm]: also export every site-centred motif as an XYZ cluster cut from the
+    structure-translate --cif FILE_OR_DIR   Structure Translate: CIF -> motif profile (+ rebuilt CIF; StructureMatcher verdict at
+                                            ltol 0.3 / stol 0.5 / 10 deg, RMSD and whole-cell CShM of the rebuilt structure are
+                                            printed and written to summary.json "fidelity")
+                                            --xyz [csm|all]: also export every site-centred motif as an XYZ cluster cut from the
                                             original CIF (xyz/*.xyz, xyz/index.json, motif_summary.csv; scripts/motif_xyz.py,
                                             no model call; docs/MOTIF_ABBREVIATIONS.md explains the file names)
     cost --run RUN [--by chain agent ...]   token usage and cost of the API calls of a run (usage.jsonl, written by the providers
@@ -457,14 +458,67 @@ def export_motif_xyz(sdir: Path, cif: Path, mode: str) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import motif_xyz
 
-    motif_xyz.main(["--profile", str(sdir), "--cif", str(cif)] + (["--csm"] if mode == "csm" else []))
+    extra = {"plain": [], "csm": ["--csm"], "all": ["--csm", "--all-sites"]}[mode]
+    motif_xyz.main(["--profile", str(sdir), "--cif", str(cif)] + extra)
+
+
+def record_run_conditions(out: Path, cfg: dict, args) -> None:
+    """<out>/run_conditions.json: what is needed to state how the results of this folder were produced.
+
+    Code version, model, settings, tolerances and every distinct command run on the folder (a run through the
+    agent / batch transport repeats the same command; it is listed once).  Bookkeeping only: nothing of it reaches
+    a prompt.
+    """
+    import subprocess
+    from datetime import datetime, timezone
+    from matevolve.geometry import REPORT_TOLERANCES, RMSD_TOLERANCES
+    from matevolve.llm import accepts_temperature
+
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def git(*a: str) -> str:
+        try:
+            return subprocess.run(["git", *a], cwd=ROOT, capture_output=True, text=True, timeout=20).stdout.strip()
+        except Exception:
+            return ""
+
+    def version(name: str) -> str:
+        try:
+            from importlib.metadata import version as v
+            return v(name)
+        except Exception:
+            return ""
+
+    path = out / "run_conditions.json"
+    old = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    command = "python " + " ".join(shlex.quote(a) for a in [Path(sys.argv[0]).as_posix().replace(ROOT.as_posix() + "/", "")] + sys.argv[1:])
+    llm = cfg.get("llm") or {}
+    cond = {
+        "first_run_utc": old.get("first_run_utc", now), "last_run_utc": now,
+        "commands": old.get("commands", []) + ([command] if command not in old.get("commands", []) else []),
+        "code": {"commit": git("rev-parse", "HEAD"), "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+                 "uncommitted_changes": bool(git("status", "--porcelain", "--untracked-files=no"))},
+        "llm": {k: llm.get(k) for k in ("provider", "model", "temperature", "max_tokens")},
+        "temperature_sent": bool(llm.get("temperature") is not None and accepts_temperature(str(llm.get("model", "")))),
+        "translate": cfg.get("translate") or {},
+        "acceptance": "coverage recall == 1 and precision >= translate.precision_threshold (motif-by-motif verdicts by the "
+                      "language model, ratios and rule in Python) and StructureMatcher(original, rebuilt)",
+        "structure_matcher_report": dict(REPORT_TOLERANCES), "rmsd_correspondence_tolerances": dict(RMSD_TOLERANCES),
+        "fidelity": "rmsd_A: pymatgen get_rms_dist (rebuilt scaled to the volume per atom of the original); cshm: Eq. S5 of "
+                    "the paper's SI S4.2 over the cell, translation / rotation (proper or improper) / uniform scaling "
+                    "minimized, atom correspondence from StructureMatcher",
+        "xyz": getattr(args, "xyz", None),
+        "packages": {n: version(n) for n in ("pymatgen", "spglib", "matgl", "torch", "numpy", "anthropic")},
+    }
+    path.write_text(json.dumps(cond, indent=1), encoding="utf-8")
 
 
 def translate_cli(args) -> None:
     """structure-translate / motif-translate on files, without the database."""
     from pymatgen.core import Structure
 
-    from matevolve.geometry import REPORT_TOLERANCES, rmsd, structures_match
+    from matevolve.geometry import REPORT_TOLERANCES, cshm, rmsd, structures_match
     from matevolve.profile import DesignConcept, MotifProfile, parse_profile_txt, profile_to_txt
 
     cfg = load_yaml(Path(args.config))
@@ -475,6 +529,8 @@ def translate_cli(args) -> None:
 
     if args.step == "structure-translate":
         xyz = getattr(args, "xyz", None)
+        out.mkdir(parents=True, exist_ok=True)
+        record_run_conditions(out, cfg, args)
         src = Path(args.cif)
         cifs = sorted(src.glob("*.cif")) if src.is_dir() else [src]
         for cif in cifs:
@@ -485,7 +541,7 @@ def translate_cli(args) -> None:
                 if xyz and not (sdir / "xyz" / "index.json").is_file():
                     export_motif_xyz(sdir, cif, xyz)
                 continue
-            if isinstance(llm, AgentClient):
+            if hasattr(llm, "chain"):
                 llm.chain = cif.stem
             try:
                 res = translator.structure_translate(s, source=cif.stem)
@@ -499,8 +555,16 @@ def translate_cli(args) -> None:
                 (sdir / f"{cif.stem}.txt").write_text(profile_to_txt(res.profile), encoding="utf-8")
                 line += f" motifs={len(res.profile)}"
             if res.rebuilt is not None:
-                d = rmsd(s, res.rebuilt)
-                line += f" match={structures_match(s, res.rebuilt, REPORT_TOLERANCES)} rmsd={d if d is None else round(d, 3)}"
+                d, c = rmsd(s, res.rebuilt), cshm(s, res.rebuilt)
+                ok = structures_match(s, res.rebuilt, REPORT_TOLERANCES)
+                line += f" match={ok} rmsd={d if d is None else round(d, 3)} cshm={c if c is None else round(c, 4)}"
+                # whole-cell fidelity of the rebuilt structure, kept with the result (the other keys are untouched)
+                sfile = sdir / "summary.json"
+                if sfile.is_file():
+                    summary = json.loads(sfile.read_text())
+                    summary["fidelity"] = {"structure_match": bool(ok), "rmsd_A": d if d is None else round(d, 4),
+                                           "cshm": c if c is None else round(c, 4)}
+                    sfile.write_text(json.dumps(summary, indent=1))
             print(line, "->", sdir)
             if xyz:
                 export_motif_xyz(sdir, cif, xyz)
@@ -521,7 +585,7 @@ def translate_cli(args) -> None:
         sdir = out / name
         sdir.mkdir(parents=True, exist_ok=True)
         operator = build_operator(cfg, llm)
-        if isinstance(llm, AgentClient):
+        if hasattr(llm, "chain"):
             llm.chain = name
         try:
             if (sdir / "design.json").is_file():
@@ -560,7 +624,7 @@ def translate_cli(args) -> None:
             raise SystemExit("the profile has no 'Composition:' line: pass --composition")
         design = DesignConcept(composition=prof.composition, text_description=prof.text_description(),
                                motifs=[m.text for m in prof.motifs], operator="MANUAL")
-    if isinstance(llm, AgentClient):
+    if hasattr(llm, "chain"):
         llm.chain = prof_path.stem
     try:
         res = translator.motif_translate(design)
@@ -583,9 +647,10 @@ def main() -> None:
     ap.add_argument("--grid-search-alpha", action="store_true", help="score: re-select the ERS alpha by cross-validation")
     ap.add_argument("--score", action="store_true", help="update: also write the ERS report")
     ap.add_argument("--cif", help="structure-translate: a CIF file or a folder of CIFs")
-    ap.add_argument("--xyz", nargs="?", const="plain", choices=["plain", "csm"],
+    ap.add_argument("--xyz", nargs="?", const="plain", choices=["plain", "csm", "all"],
                     help="structure-translate: also write xyz/*.xyz, xyz/index.json and motif_summary.csv per structure "
-                         "(scripts/motif_xyz.py; 'csm' adds the ChemEnv continuous symmetry measures)")
+                         "(scripts/motif_xyz.py; 'csm' adds the ChemEnv continuous symmetry measures; 'all' = csm and one XYZ "
+                         "per matching site instead of one per symmetry orbit)")
     ap.add_argument("--profile", help="motif-translate: a motif profile (<id>.txt, <id>.profile.json or design.json)")
     ap.add_argument("--parents", nargs="+", help="motif-translate: two (or more) parent profiles -> the design agent edits them "
                                                  "into one offspring design (--operator), which is then realized")

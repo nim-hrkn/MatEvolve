@@ -117,3 +117,61 @@ def test_cost_command(tmp_path):
     assert "28.0000" in r.stdout and "s1" in r.stdout and "text2cif" in r.stdout
     assert json.loads((tmp_path / "usage_summary.json").read_text())["total"]["calls"] == 1
     assert run("--run", str(tmp_path / "nothing")).returncode != 0
+
+
+def test_whole_cell_cshm():
+    from pymatgen.core import Lattice, Structure
+    from matevolve.geometry import cshm, rmsd
+
+    a = Structure(Lattice.cubic(4.0), ["Fe", "Co", "Y", "B"], [[0, 0, 0], [0.5, 0.5, 0], [0.5, 0, 0.5], [0, 0.5, 0.5]])
+    assert cshm(a, a) == pytest.approx(0.0, abs=1e-8)
+    b = a.copy()
+    b.translate_sites([1], [0.03, 0, 0])
+    c = cshm(a, b)
+    q = a.cart_coords - a.cart_coords.mean(axis=0)
+    assert 0 < c <= 100 * 0.12 ** 2 / (q ** 2).sum() + 1e-9      # one atom moved by 0.12 A: superposition can only lower it
+    big = a.copy()
+    big.scale_lattice(a.volume * 1.2)                 # uniform scaling and a rigid shift cost nothing
+    big.translate_sites(range(len(big)), [0.1, 0.2, 0.3])
+    assert cshm(a, big) == pytest.approx(0.0, abs=1e-8)
+    assert cshm(a, Structure(Lattice.cubic(4.0), ["Fe"], [[0, 0, 0]])) is None      # no correspondence
+
+
+def test_standardizer_notes_are_split_off():
+    from matevolve.agents.cif2text import Standardizer
+
+    reply = ("Motif #1: A [cage] of [center] Y.\nSecond line of the paragraph.\n\n"
+             "Motif #2: A [layer] of [framework] Co. [Co-Co] in [typical bond] regime.\n\n"
+             "Notes on choices I made:\n\n- **Radii:** Cordero radii.\n- **Motif #1:** no tag fits.")
+    parsed, notes = Standardizer.parse_with_notes(reply)
+    assert parsed == {1: "A [cage] of [center] Y. Second line of the paragraph.",
+                      2: "A [layer] of [framework] Co. [Co-Co] in [typical bond] regime."}
+    assert notes.startswith("Notes on choices") and "Motif #1:** no tag fits" in notes
+    assert Standardizer.parse(reply) == parsed
+    plain = "Motif #1: A [cage] of [center] Y.\n\nMotif #2: A [layer] of Co.\n\nIt shares corners with adjacent motifs."
+    parsed, notes = Standardizer.parse_with_notes(plain)                 # a second block that is not a note is kept
+    assert notes == "" and parsed[2].endswith("It shares corners with adjacent motifs.")
+
+
+def test_collect_motif_results(tmp_path):
+    out = tmp_path / "out"
+    (out / "s2" / "xyz").mkdir(parents=True)
+    (out / "s2" / "summary.json").write_text(json.dumps({
+        "accepted": True, "n_attempts": 2, "fidelity": {"structure_match": True, "rmsd_A": 0.1, "cshm": 0.2},
+        "xyz_coverage": {"n_sites": 4, "centre": 3, "centre_or_shell": 4, "not_covered": 0, "motifs_without_xyz": ["1"],
+                         "motifs_shell_mismatch": [], "n_sites_shell_mismatch": 0}}))
+    (out / "s2" / "motif_summary.csv").write_text("entry_id,motif_id,motif_file\ns2,1,\ns2,2,m2_x.xyz\n")
+    (out / "s10").mkdir()
+    (out / "s10" / "summary.json").write_text(json.dumps({"accepted": False, "n_attempts": 5}))
+    cifs = tmp_path / "cifs"
+    cifs.mkdir()
+    for n in ("s2", "s10", "s3"):
+        (cifs / f"{n}.cif").write_text("")
+    r = subprocess.run([sys.executable, str(ROOT / "scripts" / "collect_motif_results.py"), "--root", str(out), "--cifs", str(cifs)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    import csv
+    rows = list(csv.DictReader((out / "annotation_status.csv").open()))
+    assert [(x["entry_id"], x["status"]) for x in rows] == [("s2", "accepted"), ("s3", "no result"), ("s10", "rejected")]
+    assert rows[0]["cshm"] == "0.2" and rows[0]["n_motifs_without_xyz"] == "1" and rows[2]["n_attempts"] == "5"
+    assert len(list(csv.DictReader((out / "motif_summary_all.csv").open()))) == 2
