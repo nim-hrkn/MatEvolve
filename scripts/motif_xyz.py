@@ -423,13 +423,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                           "neighbour_distances": [round(d, 4) for _, _, d in m.neighbours]})
 
     fields = ["entry_id", "motif_id", "abbrev", "motif_file", "motif_name", "kind", "centre_el", "CN_text", "shell_text", "archetype", "archetype_in_vocabulary",
-              "shell_found", "CN", "n_occurrences", "n_orbits", "match_score", "centre_site", "chemenv_geometry", "csm", "note"]
+              "shell_found", "CN", "n_occurrences", "n_orbits", "match_score", "centre_site", "chemenv_geometry", "csm", "note",
+              "n_centre_sites", "n_sites_in_clusters", "n_sites_cell"]
+    for r in rows:      # the motif's share of the cell: sites that are its centres / sites in its clusters (centre + shell)
+        centres = set(cov_centres.get(r["motif_id"], []))
+        r["n_centre_sites"] = len(centres)
+        r["n_sites_in_clusters"] = len(centres | set(cov_shells.get(r["motif_id"], [])))
+        r["n_sites_cell"] = len(structure)
     with (out.parent / "motif_summary.csv").open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
     cov = coverage_report(structure, cov_centres, cov_shells)
     (out / "index.json").write_text(json.dumps({"entry_id": entry_id, "cif": str(cif), "motifs": index, "coverage": cov}, indent=1))
+    # the structure's totals also go into the summary.json of Structure Translate, if this is such a folder
+    # (the other keys are kept; the details per site stay in xyz/index.json)
+    sfile = pfile.parent / "summary.json"
+    if sfile.is_file():
+        summary = json.loads(sfile.read_text())
+        without = [r["motif_id"] for r in rows if not r["motif_file"]]
+        summary["xyz_coverage"] = {"n_sites": cov["n_sites"], "centre": cov["covered_as_centre"],
+                                   "centre_or_shell": cov["covered_as_centre_or_shell"], "not_covered": len(cov["not_covered"]),
+                                   "motifs_without_xyz": sorted(set(without), key=without.index)}
+        sfile.write_text(json.dumps(summary, indent=1))
 
     print(f"{entry_id}: {len(structure)} sites, {len(profile.get('motifs', []))} motifs -> {out}")
     for r in rows:

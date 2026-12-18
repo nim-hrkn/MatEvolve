@@ -94,5 +94,8 @@ runs/<name>/
 ```
 runs/<name>/structure_translate/<sid>/{<sid>.txt, profile.json, rebuilt.cif, attempts.json, summary.json}
 runs/<name>/structure_translate/<sid>/{motif_summary.csv, xyz/*.xyz, xyz/index.json}    only with --xyz (scripts/motif_xyz.py)
+        --xyz also adds "xyz_coverage" {n_sites, centre, centre_or_shell, not_covered, motifs_without_xyz} to summary.json;
+        motif_summary.csv has one row per motif cluster with its share of the cell (n_centre_sites, n_sites_in_clusters,
+        n_sites_cell); the sites themselves are listed in xyz/index.json ("coverage")
 runs/<name>/motif_translate/<sid>/{final.cif, final_raw_llm.cif, reprofile.json, attempts.json, summary.json}
 ```
