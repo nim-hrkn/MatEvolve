@@ -200,3 +200,22 @@ def test_reply_cut_off_at_the_budget_is_not_used_and_given_up_after_two_tries(tm
         raise AssertionError("ReplyUnavailable expected")
     assert [e for b in client.ledger()["batches"] for e in b["errors"].values()] == [
         "empty reply (stop_reason='max_tokens')", "truncated reply (stop_reason='max_tokens')"]
+
+
+def test_request_id_by_attempt_and_effort(tmp_path):
+    from matevolve.llm import BatchClient, LLMConfig
+
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    plain = BatchClient(tmp_path / "a", model="some-model")
+    plain.attempt = 3
+    assert plain.request_id(messages) == BatchClient(tmp_path / "b", model="some-model").request_id(messages)   # default: off
+    client = LLMConfig(provider="batch", exchange=str(tmp_path / "c"), model="claude-fable-5-2", effort="medium",
+                       request_id_by_attempt=True).build()
+    ids = []
+    for attempt in (1, 2, 2):
+        client.attempt = attempt
+        ids.append(client.request_id(messages))
+    assert ids[0] != ids[1] == ids[2] and ids[0] != plain.request_id(messages)
+    p = client.params({"messages": messages[1:], "system": "s"})
+    assert p["output_config"] == {"effort": "medium"} and "temperature" not in p
+    assert "output_config" not in plain.params({"messages": messages[1:]})

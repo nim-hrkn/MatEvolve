@@ -499,7 +499,7 @@ def record_run_conditions(out: Path, cfg: dict, args) -> None:
         "commands": old.get("commands", []) + ([command] if command not in old.get("commands", []) else []),
         "code": {"commit": git("rev-parse", "HEAD"), "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
                  "uncommitted_changes": bool(git("status", "--porcelain", "--untracked-files=no"))},
-        "llm": {k: llm.get(k) for k in ("provider", "model", "temperature", "max_tokens")},
+        "llm": {k: llm.get(k) for k in ("provider", "model", "temperature", "max_tokens", "effort", "request_id_by_attempt")},
         "temperature_sent": bool(llm.get("temperature") is not None and accepts_temperature(str(llm.get("model", "")))),
         "translate": cfg.get("translate") or {},
         "acceptance": "coverage recall == 1 and precision >= translate.precision_threshold (motif-by-motif verdicts by the "
@@ -541,6 +541,8 @@ def translate_cli(args) -> None:
             source = {"cif": cif.name, "cif_sha256": hashlib.sha256(cif.read_bytes()).hexdigest(),
                       "cif_frac_tolerance": CIF_FRAC_TOLERANCE, "model": (cfg.get("llm") or {}).get("model"),
                       "n_sites": len(s), "formula": s.composition.formula}     # the cell handed to the model, unconverted
+            if (cfg.get("llm") or {}).get("effort"):      # only when set, so that earlier records stay comparable
+                source["effort"] = cfg["llm"]["effort"]
             if (sdir / "summary.json").is_file():
                 old = json.loads((sdir / "summary.json").read_text()).get("input")
                 if old != source:

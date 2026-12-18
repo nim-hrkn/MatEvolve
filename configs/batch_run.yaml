@@ -12,6 +12,8 @@ llm:                                   # BATCH API VERSION: every model call of 
   model: claude-fable-5-2              # API identifier of the model (Fable 5.2; the reported runs used claude-fable-5, see magnet_run.yaml)
   temperature: 0.5                     # sampling temperature; not sent to models that reject it (Fable 5.x, Opus 4.7+, ...: model default)
   max_tokens: 64000                    # reply budget per call, thinking included (Fable 5.2 always thinks: 16000 left no room for the CIF of cells above ~40 atoms)
+  # effort: medium                     # output_config.effort (low | medium | high | xhigh | max); unset: the model's default
+  # request_id_by_attempt: true        # an attempt whose messages equal an earlier attempt's is asked anew, not replayed
   api_key_env: ANTHROPIC_API_KEY       # environment variable holding the API key (never written in this file)
   # exchange: runs/<run>/llm           # default: <run>/llm (pending/ requests, replies/ results, batches.json ledger)
 

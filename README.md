@@ -441,6 +441,9 @@ Each chain is sequential (extraction, standardizer, Text2CIF, re-extraction, cov
 advances all waiting chains by one model call; a Structure Translate attempt is 5–10 round trips. `runs/<run>/llm/batches.json`
 records every batch (id, request ids, status, errors). A request that errored or expired stays pending and is sent
 again by the next `batch`; if the model's API rejects `temperature`, the requests are resent with the model default.
+`llm.effort` (optional) is sent as `output_config.effort`. With `llm.request_id_by_attempt: true` the attempt number of
+Structure / Motif Translate is part of the request id (never of a prompt): without it, an attempt whose messages equal
+those of an earlier attempt (the same feedback twice) replays the earlier reply and is not a new try.
 A reply that is empty or cut off at `llm.max_tokens` (thinking counts toward it) is never used. After two such replies
 to the same request the request is given up (`llm/failed/<id>.txt`, `ReplyUnavailable`): Structure / Motif Translate
 count that attempt as failed and go on, so a structure the model cannot write within the budget ends as rejected

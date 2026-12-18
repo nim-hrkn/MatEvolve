@@ -154,6 +154,7 @@ class Translator:
         last_rebuilt: Optional[Structure] = None
         for i in range(1, self.translate_budget + 1):
             log.info("StructureTranslate %s attempt %d/%d", source or "", i, self.translate_budget)
+            self._set_attempt(i)
             try:
                 profile = self.cif2text.translate(structure, feedback=feedback, source=source)
             except (ValueError, EmptyReply) as exc:        # no motifs / standardization failed / no usable reply
@@ -210,6 +211,13 @@ class Translator:
         log.warning("StructureTranslate %s: rejected after %d attempts", source or "", self.translate_budget)
         return TranslateResult(False, last_profile, last_rebuilt, attempts)
 
+    def _set_attempt(self, i: int) -> None:
+        """Tell the file-exchange client which attempt is running (used only for its request ids, never in a prompt)."""
+        for agent in (self.cif2text, self.text2cif, self.coverage, getattr(self.cif2text, "standardizer", None)):
+            llm = getattr(agent, "llm", None)
+            if llm is not None and hasattr(llm, "attempt"):
+                llm.attempt = i
+
     # ------------------------------------------------------------------
     # Motif Translate
     # ------------------------------------------------------------------
@@ -221,6 +229,7 @@ class Translator:
         attempts: List[RealizeAttempt] = []
         for j in range(1, self.realize_budget + 1):
             log.info("MotifTranslate %s attempt %d/%d", design.composition, j, self.realize_budget)
+            self._set_attempt(j)
             try:
                 gen = session.generate(feedback)
             except EmptyReply as exc:                      # no usable reply within the output budget
