@@ -99,9 +99,9 @@ class MatEvolve:
         return llm if isinstance(llm, AgentClient) else None
 
     def _chain(self, label: str) -> None:
-        a = self._agent()
-        if a is not None:
-            a.chain = label
+        llm = getattr(self.translator.cif2text, "llm", None)
+        if llm is not None and hasattr(llm, "chain"):      # AgentClient / BatchClient (request files), RecordingClient (usage.jsonl)
+            llm.chain = label
 
     def _wait(self, exc: NeedReply, label: str) -> bool:
         """Record a chain that stopped for a model reply; True while more chains may be started."""

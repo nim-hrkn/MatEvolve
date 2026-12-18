@@ -7,7 +7,10 @@ out.  The reported experiments used a single frozen commercial model
 0.5 for every agent; :class:`AnthropicClient` reproduces that setting.
 :class:`OpenAICompatibleClient` targets any server that speaks the
 OpenAI chat-completions protocol, so the framework can be re-run with other
-hosted or self-hosted models.  :class:`RecordingClient` and
+hosted or self-hosted models.  :class:`AgentClient` exchanges requests and
+replies as files with the Claude session that runs a skill, and
+:class:`BatchClient` sends the same request files to the Anthropic Message
+Batches API (half price, asynchronous).  :class:`RecordingClient` and
 :class:`ScriptedClient` support logging and offline tests.
 """
 
@@ -22,7 +25,9 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import usage
 
 Message = Dict[str, str]
 log = logging.getLogger(__name__)
@@ -106,6 +111,7 @@ class AnthropicClient(LLMClient):
         )
         self.max_tokens = max_tokens
         self.max_retries = max_retries
+        self.last_usages: List[Tuple[object, bool]] = []     # (usage, reply used) of every response of the last complete()
 
     _temperature_unsupported = False       # set once the API has rejected the parameter (class-wide)
 
@@ -133,10 +139,12 @@ class AnthropicClient(LLMClient):
             else:
                 kwargs["extra_body"] = {"temperature": t}      # SDK >= 1.0: pass it through to the API
         delay = 2.0
+        self.last_usages = []
         for attempt in range(self.max_retries):
             try:
                 resp = self._client.messages.create(**kwargs)
                 text = "".join(block.text for block in resp.content if getattr(block, "type", "") == "text").strip()
+                self.last_usages.append((getattr(resp, "usage", None), bool(text)))     # billed even if empty
                 if text:
                     return text
                 # no text block (e.g. the model stopped before writing any): a transient failure, retried below
@@ -228,10 +236,26 @@ class RecordingClient(LLMClient):
         self.inner = inner
         self.log_path = Path(log_path)
         self.step = step
+        self.chain = ""                     # label of the current chain (structure id / design step), set by the caller
+        self.usage_path = self.log_path.parent / usage.USAGE_FILE
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    def _record_usage(self, messages: Sequence[Message]) -> None:
+        """Token counts of every API response of the call just made (``usage.jsonl`` next to the log)."""
+        spent = list(getattr(self.inner, "last_usages", None) or [])
+        if not spent:
+            return
+        self.inner.last_usages = []
+        system = next((m["content"] for m in messages if m["role"] == "system"), "")
+        for u, used in spent:
+            usage.record(self.usage_path, u, mode="api", model=self.model, step=self.step, chain=self.chain,
+                         agent=usage.agent_of(system), request=AgentClient.request_id(messages), used=used)
+
     def complete(self, messages: Sequence[Message], temperature: Optional[float] = None) -> str:
-        reply = self.inner.complete(messages, temperature=temperature)
+        try:
+            reply = self.inner.complete(messages, temperature=temperature)
+        finally:
+            self._record_usage(messages)        # also the responses of a call that ended in an error
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with self.log_path.open("a", encoding="utf-8") as fh:
             for m in messages:
@@ -326,8 +350,160 @@ class AgentClient(LLMClient):
             fh.write(rid + "\n")
 
     def pending(self) -> List[Path]:
-        """Every request still waiting for a reply (across runs)."""
+        """Every request still waiting for a reply (across runs).
+
+        BatchClient: this includes the requests already sent to the API (``in_flight``)."""
         return sorted(self.pending_dir.glob("*.json"))
+
+
+class BatchClient(AgentClient):
+    """The batch transport: the request files of :class:`AgentClient` are answered by the Message Batches API.
+
+    Same file exchange as the skill version -- every agent call is ``complete(messages)``; a
+    reply present in ``replies/<id>.txt`` is returned, otherwise the request is written to
+    ``pending/<id>.json`` and :class:`NeedReply` stops the chain -- but the replies are
+    fetched from the Anthropic Message Batches API (``POST /v1/messages/batches``), which
+    processes requests asynchronously at half the price of the Messages API:
+
+    * :meth:`submit` sends every pending request not yet in an open batch as one batch
+      (``custom_id`` = request id) and records the batch in ``batches.json``;
+    * :meth:`fetch` retrieves every batch that has ended and writes each successful result
+      to ``replies/<id>.txt``; a request that errored or expired stays pending and is sent
+      again by the next ``submit`` (the error is kept in ``batches.json``).
+
+    A command (``init``, ``generate``, ``update``, ``structure-translate``, ...) run with this
+    client advances every chain to its next model call and stops; ``run_matevolve.py batch``
+    fetches / submits; re-running the command replays the replies and advances every chain
+    one more step.  One batch round trip (usually well under an hour, 24 h at most) therefore
+    moves all ``loop.parallel_chains`` chains together by one model call.  The API client is
+    created lazily, so the file exchange works without the ``anthropic`` package (tests).
+    """
+
+    LEDGER = "batches.json"
+
+    def __init__(self, exchange: Path, model: str = DEFAULT_MODEL, temperature: float = DEFAULT_TEMPERATURE,
+                 max_tokens: int = 16000, api_key: Optional[str] = None) -> None:
+        super().__init__(exchange, model, temperature)
+        self.max_tokens = max_tokens
+        self.api_key = api_key
+        self.ledger_path = self.exchange / self.LEDGER
+        self.usage_path = self.exchange / usage.USAGE_FILE
+        self._api = None                    # anthropic.Anthropic(...).messages.batches, created on first use
+
+    # -- API ----------------------------------------------------------------
+    @property
+    def api(self):
+        """The ``messages.batches`` resource of the SDK (tests inject a stand-in)."""
+        if self._api is None:
+            try:
+                import anthropic  # type: ignore
+            except ImportError as exc:  # pragma: no cover
+                raise ImportError("pip install anthropic") from exc
+            self._api = anthropic.Anthropic(api_key=self.api_key or os.environ.get("ANTHROPIC_API_KEY")).messages.batches
+        return self._api
+
+    # -- ledger -------------------------------------------------------------
+    def ledger(self) -> Dict[str, object]:
+        if self.ledger_path.is_file():
+            return json.loads(self.ledger_path.read_text(encoding="utf-8"))
+        return {"batches": [], "temperature_unsupported": False}
+
+    def _save(self, ledger: Dict[str, object]) -> None:
+        self.ledger_path.write_text(json.dumps(ledger, indent=1, ensure_ascii=False), encoding="utf-8")
+
+    def open_batches(self) -> List[Dict[str, object]]:
+        """Batches submitted and not yet fetched (results not written)."""
+        return [b for b in self.ledger()["batches"] if not b.get("fetched")]
+
+    def in_flight(self) -> Dict[str, str]:
+        """request id -> batch id, for every request in an open batch."""
+        return {rid: b["id"] for b in self.open_batches() for rid in b["ids"]}
+
+    def unsubmitted(self) -> List[Path]:
+        """Pending requests that are in no open batch (new, or errored / expired in an earlier one)."""
+        flying = self.in_flight()
+        return [p for p in self.pending() if p.stem not in flying and not (self.replies_dir / f"{p.stem}.txt").is_file()]
+
+    # -- requests -----------------------------------------------------------
+    def params(self, request: Dict[str, object], temperature_unsupported: bool = False) -> Dict[str, object]:
+        """The Messages API parameters of one request file."""
+        p: Dict[str, object] = {"model": self.model, "max_tokens": self.max_tokens, "messages": request["messages"]}
+        if request.get("system"):
+            p["system"] = request["system"]
+        if self.temperature is not None and not temperature_unsupported:
+            p["temperature"] = self.temperature
+        return p
+
+    def submit(self) -> Optional[str]:
+        """Send every unsubmitted pending request as one batch; returns the batch id (None if nothing to send)."""
+        paths = self.unsubmitted()
+        if not paths:
+            return None
+        ledger = self.ledger()
+        requests, ids = [], []
+        for path in paths:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            requests.append({"custom_id": d["id"], "params": self.params(d, bool(ledger.get("temperature_unsupported")))})
+            ids.append(d["id"])
+        batch = self.api.create(requests=requests)
+        ledger["batches"].append({"id": batch.id, "status": batch.processing_status, "ids": ids, "step": self.step,
+                                  "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "fetched": False, "errors": {}})
+        self._save(ledger)
+        log.info("batch %s: %d request(s) submitted", batch.id, len(ids))
+        return batch.id
+
+    def _record_usage(self, rid: str, batch_id: str, message: object, used: bool) -> None:
+        """Token counts of one batch result (``usage.jsonl`` in the exchange folder), labelled from its request file."""
+        pend = self.pending_dir / f"{rid}.json"
+        req = json.loads(pend.read_text(encoding="utf-8")) if pend.is_file() else {}
+        usage.record(self.usage_path, getattr(message, "usage", None), mode="batch",
+                     model=getattr(message, "model", None) or self.model, step=str(req.get("step", "")),
+                     chain=str(req.get("chain", "")), agent=usage.agent_of(str(req.get("system", ""))),
+                     request=rid, batch=batch_id, used=used)
+
+    def fetch(self) -> Dict[str, int]:
+        """Write the results of every ended batch to ``replies/``; returns counts (written / errored / processing)."""
+        counts = {"written": 0, "errored": 0, "processing": 0}
+        ledger = self.ledger()
+        for entry in ledger["batches"]:
+            if entry.get("fetched"):
+                continue
+            batch = self.api.retrieve(entry["id"])
+            entry["status"] = batch.processing_status
+            if batch.processing_status != "ended":
+                counts["processing"] += len(entry["ids"])
+                continue
+            errors: Dict[str, str] = {}
+            for result in self.api.results(entry["id"]):
+                rid, kind = result.custom_id, result.result.type
+                if kind == "succeeded":
+                    text = "".join(b.text for b in result.result.message.content if getattr(b, "type", "") == "text").strip()
+                    self._record_usage(rid, entry["id"], result.result.message, bool(text))     # billed even if empty
+                    if text:
+                        (self.replies_dir / f"{rid}.txt").write_text(text, encoding="utf-8")
+                        pend = self.pending_dir / f"{rid}.json"
+                        if pend.is_file():
+                            pend.unlink()                           # answered: no longer pending
+                        counts["written"] += 1
+                        continue
+                    errors[rid] = f"empty reply (stop_reason={getattr(result.result.message, 'stop_reason', None)!r})"
+                elif kind == "errored":
+                    err = result.result.error.error
+                    errors[rid] = f"{getattr(err, 'type', 'error')}: {getattr(err, 'message', '')}"
+                    if "temperature" in str(getattr(err, "message", "")).lower():
+                        ledger["temperature_unsupported"] = True        # resent without it (model default sampling)
+                        log.warning("the Messages API of %s does not accept a 'temperature' parameter; the requests are "
+                                    "resubmitted with the model's default sampling (requested T=%.2f cannot be set)",
+                                    self.model, self.temperature)
+                else:
+                    errors[rid] = kind                                  # canceled | expired: resubmitted
+            entry["errors"] = errors
+            entry["fetched"] = True
+            entry["ended"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            counts["errored"] += len(errors)
+            log.info("batch %s: %d reply(ies) written, %d error(s)", entry["id"], len(entry["ids"]) - len(errors), len(errors))
+        self._save(ledger)
+        return counts
 
 
 class ScriptedClient(LLMClient):
@@ -353,8 +529,9 @@ class LLMConfig:
     """Serializable description of a client (see ``configs/*.yaml``)."""
 
     provider: str = "anthropic"          # anthropic | openai | agent (replies supplied by the Claude session running a skill)
+                                         # | batch (Anthropic Message Batches API, half price, asynchronous)
                                          # | dummy (request-derived placeholder replies, no model: smoke tests)
-    exchange: str = "runs/matevolve/llm"  # provider agent: folder of the request / reply files
+    exchange: str = "runs/matevolve/llm"  # providers agent / batch: folder of the request / reply files
     model: str = DEFAULT_MODEL
     temperature: float = DEFAULT_TEMPERATURE
     max_tokens: int = 16000
@@ -370,6 +547,8 @@ class LLMConfig:
             return OpenAICompatibleClient(self.model, self.temperature, base_url=self.base_url, api_key=api_key, max_tokens=self.max_tokens)
         if self.provider == "agent":
             return AgentClient(Path(self.exchange), self.model, self.temperature)
+        if self.provider == "batch":
+            return BatchClient(Path(self.exchange), self.model, self.temperature, max_tokens=self.max_tokens, api_key=api_key)
         if self.provider == "dummy":
             from .dummy_llm import DummyClient
 

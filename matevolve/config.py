@@ -19,9 +19,9 @@ def load_yaml(path: Path) -> Dict[str, Any]:
 
 
 def build_llm(cfg: Dict[str, Any], log_path: Optional[Path] = None, step: str = "") -> LLMClient:
-    """The client of the config; ``provider: agent`` exchanges replies with the skill session next to the log."""
+    """The client of the config; ``provider: agent`` / ``batch`` exchange replies through files next to the log."""
     lcfg = {k: v for k, v in (cfg.get("llm") or {}).items() if k in LLMConfig.__dataclass_fields__}
-    if lcfg.get("provider") == "agent" and log_path is not None and "exchange" not in (cfg.get("llm") or {}):
+    if lcfg.get("provider") in ("agent", "batch") and log_path is not None and "exchange" not in (cfg.get("llm") or {}):
         lcfg["exchange"] = str(Path(log_path).parent / "llm")
     llm = LLMConfig(**lcfg).build()
     if isinstance(llm, AgentClient):

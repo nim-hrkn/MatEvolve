@@ -44,6 +44,9 @@ standardizer, coverage); most structures are accepted in 1–3 attempts.
 - `<id>.txt` — the motif profile as kept in the database (`Composition:` + `Motif #k (name): paragraph`);
 - `profile.json` — the same profile as JSON (what the agents read); `rebuilt.cif` — `S'`;
 - `attempts.json` — every attempt with its coverage report and feedback; `summary.json` — `accepted`, `n_attempts`;
+- with `--xyz` (or `--xyz csm`) added to `$S`: `xyz/m<k>_<code>_<centre>_<shell>.xyz` (one cluster per motif and symmetry
+  orbit, cut from the original CIF), `xyz/index.json` (sites and the atom coverage of the cell) and `motif_summary.csv`;
+  no model call, so the request / reply cycle is unchanged (`docs/MOTIF_ABBREVIATIONS.md`);
 - `<out>/conversations.jsonl` is not written by this transport; the exchange log is `<out>/llm/conversations.jsonl`.
 
 Report to the user: accepted / rejected per structure, attempts, StructureMatcher verdict and RMSD, and where the

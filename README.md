@@ -370,7 +370,7 @@ Every command takes `--config`; `configs/magnet_run.yaml` holds the reported run
 
 | Field | Meaning | Reported run |
 |---|---|---|
-| `llm.provider`, `llm.model` | `anthropic`, `openai` (any OpenAI-compatible `base_url`), `agent` (skills, [5](#5-skill-version)), `dummy` (smoke test) | `claude-fable-5` |
+| `llm.provider`, `llm.model` | `anthropic`, `openai` (any OpenAI-compatible `base_url`), `agent` (skills, [5](#5-skill-version)), `batch` (Message Batches API, [5.1](#51-batch-api-version)), `dummy` (smoke test) | `claude-fable-5` |
 | `llm.api_key_env` | environment variable holding the key — never the key itself | `ANTHROPIC_API_KEY` |
 | `translate.translate_budget` / `realize_budget` | round trips of Structure / Motif Translate before giving up | 5 / 5 |
 | `translate.validity_budget`, `min_distance` | Text2CIF validity attempts; minimum interatomic distance (Å) | 5, 1.5 |
@@ -417,6 +417,32 @@ worker contract: [`skills/README.md`](skills/README.md); commands, inputs and ou
 installation: [1.3](#13-skills-in-cowork--claude-code--codex); chat templates: [2.1](#21-the-same-chain-as-skills),
 [3.2.1](#321-the-same-run-as-skills), [3.3.1](#331-the-same-run-as-skills). The same mechanism works without a skill:
 run any command with `configs/agent_run.yaml`, answer the request files, re-run.
+
+### 5.1 Batch API version
+
+`configs/batch_run.yaml` (= `magnet_run.yaml` with `llm.provider: batch`) uses the same request / reply files, but
+the replies come from the Anthropic [Message Batches API](https://platform.claude.com/docs/en/build-with-claude/batch-processing),
+which processes requests asynchronously at **half the price** of the Messages API (most batches finish within an
+hour, 24 h at most). A command run with this config stops at the next model call of every chain
+(`loop.parallel_chains` / `--parallel N` of them) and prints the two commands to continue with:
+
+```bash
+python scripts/run_matevolve.py update --config configs/batch_run.yaml --run runs/magnet     # stops: MODEL REPLIES NEEDED
+python scripts/run_matevolve.py batch  --config configs/batch_run.yaml --run runs/magnet     # fetches ended batches, submits the new requests
+#   ... later (add --wait to block, polling every --poll 60 s) ...
+python scripts/run_matevolve.py batch  --config configs/batch_run.yaml --run runs/magnet     # writes the results to runs/magnet/llm/replies/
+python scripts/run_matevolve.py update --config configs/batch_run.yaml --run runs/magnet     # replays them, advances every chain one step
+# or let it cycle unattended until the command stops asking:
+python scripts/run_matevolve.py batch --config configs/batch_run.yaml --run runs/magnet \
+    --drive 'python scripts/run_matevolve.py update --config configs/batch_run.yaml --run runs/magnet'
+```
+
+Each chain is sequential (extraction, standardizer, Text2CIF, re-extraction, coverage, ...), so one batch round trip
+advances all waiting chains by one model call; a Structure Translate attempt is 5–10 round trips. `runs/<run>/llm/batches.json`
+records every batch (id, request ids, status, errors). A request that errored or expired stays pending and is sent
+again by the next `batch`; if the model's API rejects `temperature`, the requests are resent with the model default.
+Needs API credentials (`ant auth login`, or `llm.api_key_env`); `--out` instead of `--run` for `structure-translate` /
+`motif-translate` outputs.
 
 ---
 

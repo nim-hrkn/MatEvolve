@@ -41,6 +41,7 @@ unselected rows `generation` is a lower bound inferred from their parents (see t
 ```
 configs/magnet_run.yaml                every run setting (LLM, budgets, thresholds, database path and column names)
 configs/agent_run.yaml                 the same with llm.provider: agent -- the skill version (model replies exchanged as files)
+configs/batch_run.yaml                 the same with llm.provider: batch -- the request files answered by the Message Batches API
 configs/smoke_run.yaml                 llm.provider: dummy + miniature budgets -- scripts/smoke_test.sh writes a complete example of this layout to runs/smoke/
 database/motif_groups/clusters.json    frozen motif-group vocabulary (clustering.clusters_json): the 17 groups of the reported run ship with the
                                        database (label, prototype, exemplars, members, outliers); written by the matevolve-cluster skill
@@ -56,9 +57,12 @@ runs/<name>/
 ├── cluster_init/, cluster_db_gXX/        state folders of the matevolve-cluster skill (motifs.json, prototypes.json, round_XX/ votes,
 │                                      assignments_final.csv, clusters.json): initial clustering / assignment of each generation's new structures
 ├── logs/conversations.jsonl           every model message of the run (step, role, content, timestamp) -- API providers
-├── llm/                               agent transport (llm.provider: agent, the skill version) instead of the API
+├── logs/usage.jsonl                   token counts of every billed API response (model, step, chain, agent, used) -- provider anthropic;
+│                                      provider batch writes llm/usage.jsonl; `cost --run <run>` sums them -> usage_summary.json
+├── llm/                               agent / batch transport (llm.provider: agent | batch) instead of the Messages API
 │   ├── pending/<id>.json              requests waiting for a reply: id, step, chain, system, messages, reply_file, instructions
-│   ├── replies/<id>.txt               the replies written by the session (or by hand); <id> = hash of the conversation
+│   ├── replies/<id>.txt               the replies written by the session (or by hand, or by 'batch'); <id> = hash of the conversation
+│   ├── batches.json                   provider batch only: every Message Batch submitted (id, request ids, status, errors)
 │   ├── conversations.jsonl, used.txt  every answered exchange (same format as logs/conversations.jsonl), ids already logged
 ├── DUMMY_LLM.txt                      present only in a run made with llm.provider: dummy (smoke test): nothing in the folder is a result
 ├── metrics.json                       optional `score` report — benchmark counts (stable, unique, novel, SUN, magnetic, new prototype,
@@ -89,5 +93,6 @@ runs/<name>/
 
 ```
 runs/<name>/structure_translate/<sid>/{<sid>.txt, profile.json, rebuilt.cif, attempts.json, summary.json}
+runs/<name>/structure_translate/<sid>/{motif_summary.csv, xyz/*.xyz, xyz/index.json}    only with --xyz (scripts/motif_xyz.py)
 runs/<name>/motif_translate/<sid>/{final.cif, final_raw_llm.cif, reprofile.json, attempts.json, summary.json}
 ```

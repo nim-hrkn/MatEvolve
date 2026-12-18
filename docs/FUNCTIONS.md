@@ -260,7 +260,17 @@ from your external evaluation; without them the report says so.
 - `OpenAICompatibleClient(model, base_url, …)` — any OpenAI-compatible endpoint (self-hosted models).
 - `AgentClient(exchange)` — **the skill transport**: writes each request as `pending/<id>.json` and raises
   `NeedReply`; replies are read from `replies/<id>.txt` on the next run (`SKILLS.md`).
+- `BatchClient(exchange, model, temperature, max_tokens)` — **the batch transport** (`llm.provider: batch`, README 5.1):
+  the same file exchange, answered by the Anthropic Message Batches API at half price. `submit()` sends every pending
+  request not in an open batch as one batch (`custom_id` = request id, ledger `batches.json`); `fetch()` writes the
+  results of ended batches to `replies/`, leaves errored / expired requests pending for the next `submit()`, and drops
+  `temperature` once the API has rejected it. Driven by `run_matevolve.py batch [--wait] [--drive CMD]`.
 - `RecordingClient` — logs every exchange to `conversations.jsonl`; `ScriptedClient` — canned replies for tests.
+- `matevolve/usage.py` — token usage and cost. `RecordingClient` (provider `anthropic`) and `BatchClient.fetch` (provider
+  `batch`) append one line per billed API response to `usage.jsonl` (`record`); `run_matevolve.py cost --run RUN
+  [--by chain agent step model mode batch] [--price-in X --price-out Y]` prints tokens and USD per structure / agent
+  (`load`, `summarize`, `format_report`) from the price table `PRICES` (list prices, batch at half price; keep it up
+  to date by hand). The agent transport makes no API call and records nothing. Not part of any prompt.
 - `dummy_llm.DummyClient` — `llm.provider: dummy`: well-formed placeholder replies built from the request, for the
   smoke test only (README 1.4).
 

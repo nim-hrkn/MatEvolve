@@ -1,0 +1,448 @@
+#!/usr/bin/env python
+"""Export the site-centred motifs of a MatEvolve profile as XYZ clusters.
+
+MatEvolve keeps a motif profile as text only.  This post-processing tool reads
+``profile.json`` written by ``run_matevolve.py structure-translate`` (or
+``<id>.profile.json`` of a database row), parses the machine-readable parts of
+every standardized motif paragraph -- the centre element (``[center] El``, or
+the first ``[framework] El`` of a layer/chain/network), the coordination
+number (``[high CN] 12``) and the shell composition (``[binary shell] of
+7 Co + 5 Y``) -- and looks for the sites of the original CIF whose neighbour
+shell has that composition.  One XYZ file is written per motif and per
+symmetry-inequivalent matching site, centre atom at the origin, in the layout
+``xyz/m<k>_<TYPE>_<ARCH>-<CN>_<centre>_<shell>.xyz`` + ``motif_summary.csv``; the\ncodes are abbreviations of the MatEvolve vocabulary listed in ``docs/MOTIF_ABBREVIATIONS.md``.
+
+Motifs without a parsable shell composition (whole-cell stackings, nets
+described without counts) are listed in the summary without an XYZ file.
+
+Usage
+-----
+    python scripts/motif_xyz.py --profile runs/x/structure_translate/gen0-id10 \
+        --cif runs/x/cifs [--out DIR] [--csm] [--cutoff 5.0] [--symprec 0.1]
+
+``--profile`` is a folder holding ``profile.json`` or the JSON file itself;
+``--cif`` is the original CIF or a folder in which ``<source>.cif`` is found.
+``--csm`` adds ChemEnv's continuous symmetry measure (CN <= 13; the closest
+reference polyhedron and its CSM, comparable to the CShM column of the bundle).
+Deterministic; pymatgen only (ChemEnv optional).
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import re
+import sys
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+from pymatgen.core import Element, Structure
+
+# ---------------------------------------------------------------------------
+# parsing of the standardized paragraph
+# ---------------------------------------------------------------------------
+_EL = r"[A-Z][a-z]?"
+_TYPE = re.compile(r"\[(polyhedron|cage|cluster|network|layer|chain|ring|dimer|isolated_site|void|sublattice|interpenetrating)\]")
+_CENTER = re.compile(rf"\[center\]\s*({_EL})\b")
+_FRAMEWORK = re.compile(rf"\[framework\]\s*({_EL})\b")
+_CN = re.compile(r"\[(?:very high|high|medium|low) CN\]\s*(\d+)(?:\s*[-–]\s*(\d+))?")
+_SHELL = re.compile(r"\[(pure|binary|mixed) shell\]\s*of\s*([^;.\[]*)")
+_COUNT_EL = re.compile(rf"(\d+)\s*({_EL})\b")
+_AROUND = re.compile(rf"\bof\s+({_EL})\s+around\s+(?:each\s+|every\s+|the\s+)?({_EL})\b")
+_ARCHETYPE = re.compile(r"\bin\s+\[?([a-zA-Z0-9][a-zA-Z0-9\- ]*?)\]?\s+coordination\b")
+
+
+@dataclass
+class MotifSpec:
+    motif_id: str
+    name: str
+    kind: Optional[str]
+    centre: Optional[str]
+    cn_min: Optional[int]
+    cn_max: Optional[int]
+    shell: Dict[str, int]            # element -> count; empty if unknown
+    pure_shell_el: Optional[str]     # element of a [pure shell] when the count is not given
+    archetype: Optional[str]
+    note: str = ""
+    shell_els: Tuple[str, ...] = ()   # elements of a shell named without counts
+
+    @property
+    def site_centred(self) -> bool:
+        if self.centre is None:
+            return False
+        return bool(self.shell) or (self.cn_min is not None and (self.pure_shell_el is not None or bool(self.shell_els)))
+
+
+def parse_motif(motif: dict) -> MotifSpec:
+    text = motif.get("description_standardized") or motif.get("description") or ""
+    head = text.split(";", 1)[0]  # the S1 clause carries type, roles, CN and shell
+    kind = (_TYPE.search(head) or _TYPE.search(text))
+    kind_s = kind.group(1) if kind else None
+    centre = _CENTER.search(text)
+    centre_el = centre.group(1) if centre else None
+    if centre_el is None:
+        fw = _FRAMEWORK.search(head)
+        centre_el = fw.group(1) if fw else None
+    cn = _CN.search(text)
+    cn_min = cn_max = None
+    if cn:
+        cn_min = int(cn.group(1))
+        cn_max = int(cn.group(2)) if cn.group(2) else cn_min
+    shell: Dict[str, int] = {}
+    pure_el = None
+    shell_els: Tuple[str, ...] = ()
+    sh = _SHELL.search(text)
+    if sh:
+        body = sh.group(2)
+        for n, el in _COUNT_EL.findall(body):
+            if Element.is_valid_symbol(el):
+                shell[el] = shell.get(el, 0) + int(n)
+        if not shell:
+            m = _AROUND.search(sh.group(0))
+            if m:
+                pure_el = m.group(1)
+                if centre_el is None:
+                    centre_el = m.group(2)
+            elif sh.group(1) == "pure":
+                m2 = re.match(rf"\s*({_EL})\b", body)
+                if m2 and Element.is_valid_symbol(m2.group(1)):
+                    pure_el = m2.group(1)
+            else:   # "[binary shell] of Co and Y": the elements are named, the counts are not
+                shell_els = tuple(el for el in dict.fromkeys(re.findall(rf"\b({_EL})\b", body)) if Element.is_valid_symbol(el))
+    arch = _ARCHETYPE.search(text)
+    note = ""
+    if centre_el is None:
+        note = "no centre element"
+    elif not shell and pure_el is None and not (shell_els and cn_min is not None):
+        note = "no shell composition"
+    elif not shell and cn_min is None:
+        note = "pure shell without CN"
+    return MotifSpec(str(motif.get("motif_id")), motif.get("name", ""), kind_s, centre_el, cn_min, cn_max,
+                     shell, pure_el, arch.group(1).strip() if arch else None, note, shell_els)
+
+
+# ---------------------------------------------------------------------------
+# abbreviations of the MatEvolve vocabulary (see docs/MOTIF_ABBREVIATIONS.md)
+# ---------------------------------------------------------------------------
+TYPE_ABBREV = {
+    "polyhedron": "POLY", "cage": "CAGE", "cluster": "CLU", "network": "NET", "layer": "LAY", "chain": "CHN",
+    "ring": "RNG", "dimer": "DIM", "isolated_site": "ISO", "void": "VOID", "sublattice": "SUB", "interpenetrating": "IPN",
+}
+ARCHETYPE_ABBREV = {
+    # section 3 of the vocabulary (COORDINATION GEOMETRY), members only: low CN
+    "linear": "LIN", "bent": "BNT", "trigonal-planar": "TPL", "trigonal-pyramidal": "TPY", "tetrahedral": "TET",
+    "square-planar": "SQP",
+    # medium CN
+    "square-pyramidal": "SPY", "trigonal-bipyramidal": "TBP", "octahedral": "OCT", "pentagonal-bipyramidal": "PBP",
+    "square-antiprismatic": "SAP", "tri-capped-trigonal-prismatic": "TCTP",
+    # high CN
+    "cuboctahedral": "CUBO", "icosahedral": "ICO", "frank-kasper-z14": "FKZ14", "frank-kasper-z15": "FKZ15",
+    "frank-kasper-z16": "FKZ16",
+}
+# the vocabulary's own capped member (tri-capped-trigonal-prismatic) fixes the base word of the capping qualifier
+CAPPED_BASE_ABBREV = {"trigonal-prismatic": "TPR"}
+QUALIFIER_ABBREV = {"distorted-": "d", "mono-capped-": "1c", "bi-capped-": "2c", "tri-capped-": "3c"}
+NOT_IN_VOCABULARY = "NV"
+
+
+def abbreviate_archetype(arch: Optional[str]) -> str:
+    """``distorted-icosahedral`` -> ``dICO``. Only vocabulary words get a code: anything else is ``NV``.
+
+    The code is a pure function of the text, so two runs (or two agents) that write the same vocabulary
+    words get the same code; a word outside the vocabulary never produces a code of its own.
+    """
+    if not arch:
+        return "NA"
+    a = arch.strip().lower().replace(" ", "-")
+    prefix, capped = "", False
+    while a not in ARCHETYPE_ABBREV:
+        for q, code in QUALIFIER_ABBREV.items():
+            if a.startswith(q) and len(a) > len(q):
+                prefix += code
+                capped = capped or q != "distorted-"
+                a = a[len(q):]
+                break
+        else:
+            break
+    if a in ARCHETYPE_ABBREV:
+        return prefix + ARCHETYPE_ABBREV[a]
+    if capped and a in CAPPED_BASE_ABBREV:
+        return prefix + CAPPED_BASE_ABBREV[a]
+    return NOT_IN_VOCABULARY
+
+
+def archetype_in_vocabulary(arch: Optional[str]) -> Optional[bool]:
+    """None when the paragraph names no coordination geometry."""
+    return None if not arch else abbreviate_archetype(arch) != NOT_IN_VOCABULARY
+
+
+def motif_code(spec: "MotifSpec", cn: Optional[int]) -> str:
+    """``POLY_dICO-12`` : motif type, coordination archetype and CN, all in MatEvolve terms."""
+    t = TYPE_ABBREV.get(spec.kind or "", "UNK")
+    a = abbreviate_archetype(spec.archetype)
+    return f"{t}_{a}-{cn}" if cn is not None else f"{t}_{a}"
+
+
+# ---------------------------------------------------------------------------
+# site matching
+# ---------------------------------------------------------------------------
+@dataclass
+class ShellMatch:
+    site: int
+    neighbours: List[Tuple[str, np.ndarray, float]]   # (element, cartesian coords, distance)
+    composition: Dict[str, int]
+    score: int
+    orbit: int = -1
+
+    @property
+    def cn(self) -> int:
+        return len(self.neighbours)
+
+
+def _shell_at_cn(nbrs: Sequence[Tuple[str, np.ndarray, float]], cn: int, tol: float) -> List[Tuple[str, np.ndarray, float]]:
+    """The ``cn`` nearest neighbours, extended by every neighbour tied with the last one."""
+    if cn <= 0 or cn > len(nbrs):
+        return list(nbrs[:cn])
+    d_last = nbrs[cn - 1][2]
+    out = list(nbrs[:cn])
+    for el, c, d in nbrs[cn:]:
+        if d - d_last <= max(tol, 0.02 * d_last):
+            out.append((el, c, d))
+        else:
+            break
+    return out
+
+
+def match_sites(structure: Structure, spec: MotifSpec, cutoff: float, tol: float) -> List[ShellMatch]:
+    all_nbrs = structure.get_all_neighbors(cutoff)
+    target = dict(spec.shell)
+    cn_candidates: List[int]
+    if spec.cn_min is not None:
+        cn_candidates = list(range(spec.cn_min, (spec.cn_max or spec.cn_min) + 1))
+    else:
+        cn_candidates = [sum(target.values())]
+    if target and sum(target.values()) not in cn_candidates:
+        cn_candidates.append(sum(target.values()))
+    if spec.pure_shell_el and not target:
+        target = {spec.pure_shell_el: cn_candidates[0]}
+    restrict = spec.pure_shell_el if (spec.pure_shell_el and len(target) == 1) else None
+    allowed = set(spec.shell_els) if (not target and spec.shell_els) else None   # elements named, counts not given
+    matches: List[ShellMatch] = []
+    for i, site in enumerate(structure):
+        if site.specie.symbol != spec.centre:
+            continue
+        nbrs = sorted(((n.specie.symbol, np.array(n.coords), float(n.nn_distance)) for n in all_nbrs[i]), key=lambda t: t[2])
+        if restrict:
+            nbrs = [t for t in nbrs if t[0] == restrict]
+        if allowed:
+            nbrs = [t for t in nbrs if t[0] in allowed]
+        best: Optional[ShellMatch] = None
+        for cn in cn_candidates:
+            shell = _shell_at_cn(nbrs, cn, tol)
+            comp = dict(Counter(el for el, _, _ in shell))
+            score = sum(abs(comp.get(el, 0) - target.get(el, 0)) for el in set(comp) | set(target))
+            if allowed:   # no counts to compare: only a named element missing from the shell counts against the site
+                score = len(allowed - set(comp)) + abs(len(shell) - cn)
+            if best is None or score < best.score:
+                best = ShellMatch(i, shell, comp, score)
+        if best is not None:
+            matches.append(best)
+    if not matches:
+        return []
+    best_score = min(m.score for m in matches)
+    return [m for m in matches if m.score == best_score]
+
+
+def symmetry_orbits(structure: Structure, symprec: float) -> List[int]:
+    """Orbit label per site (index of the orbit's first site)."""
+    try:
+        from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+        ds = SpacegroupAnalyzer(structure, symprec=symprec).get_symmetry_dataset()
+        eq = list(ds.equivalent_atoms) if hasattr(ds, "equivalent_atoms") else list(ds["equivalent_atoms"])
+        return [int(x) for x in eq]
+    except Exception:
+        return list(range(len(structure)))
+
+
+# ---------------------------------------------------------------------------
+# ChemEnv continuous symmetry measure (optional)
+# ---------------------------------------------------------------------------
+def chemenv_csm(structure: Structure, m: ShellMatch) -> Tuple[Optional[str], Optional[float]]:
+    if m.cn > 13:  # ChemEnv has no reference polyhedra between CN 13 and its CN 20 dodecahedron
+        return None, None
+    try:
+        from pymatgen.analysis.chemenv.coordination_environments.coordination_geometry_finder import LocalGeometryFinder
+        import logging
+        logging.getLogger("pymatgen.analysis.chemenv").setLevel(logging.ERROR)
+        lgf = LocalGeometryFinder()
+        lgf.setup_parameters(centering_type="centroid", include_central_site_in_centroid=True, structure_refinement="none")
+        lgf.setup_structure(structure)
+        lgf.setup_local_geometry(m.site, [c for _, c, _ in m.neighbours])
+        res = lgf.get_coordination_symmetry_measures(only_minimum=True)
+        if not res:
+            return None, None
+        sym, val = min(((k, v["csm"]) for k, v in res.items()), key=lambda t: t[1])
+        return sym, float(val)
+    except Exception:
+        return None, None
+
+
+# ---------------------------------------------------------------------------
+# output
+# ---------------------------------------------------------------------------
+def shell_site_indices(structure: Structure, m: "ShellMatch") -> List[int]:
+    """Cell-site index of every shell atom of a match (periodic images folded back into the cell)."""
+    frac = structure.frac_coords
+    out: List[int] = []
+    for _, coords, _ in m.neighbours:
+        f = structure.lattice.get_fractional_coords(coords)
+        d = frac - f
+        d -= np.round(d)
+        out.append(int(np.argmin(np.linalg.norm(structure.lattice.get_cartesian_coords(d), axis=1))))
+    return out
+
+
+def coverage_report(structure: Structure, centres: Dict[str, List[int]], shells: Dict[str, List[int]]) -> dict:
+    """Which atoms of the cell are reached by the exported motifs, replicated over all their sites."""
+    n = len(structure)
+    els = [site.specie.symbol for site in structure]
+    c_all = sorted({i for v in centres.values() for i in v})
+    any_all = sorted(set(c_all) | {i for v in shells.values() for i in v})
+    as_centre = Counter(i for v in centres.values() for i in set(v))
+
+    def by_el(idx: Sequence[int]) -> Dict[str, str]:
+        return {el: f"{sum(1 for i in idx if els[i] == el)}/{els.count(el)}" for el in sorted(set(els))}
+
+    return {"n_sites": n,
+            "covered_as_centre": len(c_all), "covered_as_centre_by_element": by_el(c_all),
+            "not_a_centre": [{"site": i, "element": els[i]} for i in range(n) if i not in set(c_all)],
+            "covered_as_centre_or_shell": len(any_all), "covered_as_centre_or_shell_by_element": by_el(any_all),
+            "not_covered": [{"site": i, "element": els[i]} for i in range(n) if i not in set(any_all)],
+            "centre_of_several_motifs": [{"site": i, "element": els[i], "n_motifs": k} for i, k in sorted(as_centre.items()) if k > 1],
+            "centre_sites_by_motif": {k: sorted(v) for k, v in centres.items()}}
+
+
+def shell_string(comp: Dict[str, int]) -> str:
+    return "".join(f"{el}{n}" for el, n in sorted(comp.items(), key=lambda t: (-t[1], t[0])))
+
+
+def write_xyz(path: Path, structure: Structure, m: ShellMatch, comment: str) -> None:
+    centre = structure[m.site]
+    lines = [str(1 + m.cn), comment, f"{centre.specie.symbol} 0.0000 0.0000 0.0000"]
+    for el, c, _ in m.neighbours:
+        v = c - centre.coords
+        lines.append(f"{el} {v[0]:.4f} {v[1]:.4f} {v[2]:.4f}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def resolve_cif(cif_arg: Path, source: str) -> Path:
+    if cif_arg.is_file():
+        return cif_arg
+    for cand in (cif_arg / f"{source}.cif", cif_arg / source / f"{source}.cif", cif_arg / source / "final_structure.cif"):
+        if cand.is_file():
+            return cand
+    raise SystemExit(f"CIF of '{source}' not found under {cif_arg}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--profile", required=True, help="profile.json or the folder holding it")
+    ap.add_argument("--cif", required=True, help="original CIF, or a folder holding <source>.cif")
+    ap.add_argument("--out", help="output folder (default: <profile folder>/xyz)")
+    ap.add_argument("--cutoff", type=float, default=5.0, help="neighbour search radius in A (default 5.0)")
+    ap.add_argument("--tol", type=float, default=0.05, help="distance tie tolerance at the shell boundary in A (default 0.05)")
+    ap.add_argument("--symprec", type=float, default=0.1, help="symmetry tolerance for grouping equivalent sites (default 0.1)")
+    ap.add_argument("--csm", action="store_true", help="compute ChemEnv continuous symmetry measures (CN <= 13)")
+    ap.add_argument("--all-sites", action="store_true", help="one XYZ per matching site instead of one per symmetry orbit")
+    args = ap.parse_args(argv)
+
+    pdir = Path(args.profile)
+    pfile = pdir if pdir.is_file() else pdir / "profile.json"
+    if not pfile.is_file():
+        raise SystemExit(f"profile not found: {pfile}")
+    profile = json.loads(pfile.read_text())
+    source = str(profile.get("source") or pfile.parent.name)
+    entry_id = source.split(":")[0]
+    cif = resolve_cif(Path(args.cif), entry_id)
+    structure = Structure.from_file(str(cif))
+    out = Path(args.out) if args.out else pfile.parent / "xyz"
+    out.mkdir(parents=True, exist_ok=True)
+    orbits = symmetry_orbits(structure, args.symprec)
+
+    rows: List[dict] = []
+    index: List[dict] = []
+    cov_centres: Dict[str, List[int]] = {}
+    cov_shells: Dict[str, List[int]] = {}
+    for motif in profile.get("motifs", []):
+        spec = parse_motif(motif)
+        base = {"entry_id": entry_id, "motif_id": spec.motif_id, "motif_name": spec.name, "kind": spec.kind or "",
+                "centre_el": spec.centre or "", "CN_text": "" if spec.cn_min is None else (str(spec.cn_min) if spec.cn_min == spec.cn_max else f"{spec.cn_min}-{spec.cn_max}"),
+                "shell_text": shell_string(spec.shell) if spec.shell else (f"{spec.pure_shell_el}*" if spec.pure_shell_el else ("+".join(spec.shell_els) + "?" if spec.shell_els else "")),
+                "archetype": spec.archetype or "", "archetype_in_vocabulary": {None: "", True: "yes", False: "no"}[archetype_in_vocabulary(spec.archetype)], "abbrev": motif_code(spec, spec.cn_min if spec.cn_min == spec.cn_max else None)}
+        if not spec.site_centred:
+            rows.append({**base, "motif_file": "", "shell_found": "", "CN": "", "n_occurrences": 0, "n_orbits": 0,
+                         "match_score": "", "centre_site": "", "chemenv_geometry": "", "csm": "", "note": spec.note or "not site-centred"})
+            continue
+        matches = match_sites(structure, spec, args.cutoff, args.tol)
+        if not matches:
+            rows.append({**base, "motif_file": "", "shell_found": "", "CN": "", "n_occurrences": 0, "n_orbits": 0,
+                         "match_score": "", "centre_site": "", "chemenv_geometry": "", "csm": "", "note": "no site of the centre element"})
+            continue
+        for m in matches:
+            m.orbit = orbits[m.site]
+            cov_centres.setdefault(spec.motif_id, []).append(m.site)
+            cov_shells.setdefault(spec.motif_id, []).extend(shell_site_indices(structure, m))
+        reps: Dict[int, ShellMatch] = {}
+        counts: Counter = Counter()
+        for m in matches:
+            key = m.site if args.all_sites else m.orbit
+            counts[key] += 1
+            reps.setdefault(key, m)
+        n_orbits = len(reps)
+        for k, (key, m) in enumerate(sorted(reps.items())):
+            suffix = "" if n_orbits == 1 else f"_{chr(ord('a') + k)}" if k < 26 else f"_{k}"
+            code = motif_code(spec, m.cn)
+            fname = f"m{spec.motif_id}_{code}_{spec.centre}_{shell_string(m.composition)}{suffix}.xyz"
+            geom, csm = chemenv_csm(structure, m) if args.csm else (None, None)
+            comment = (f"{entry_id} motif {spec.motif_id} {code} '{spec.name}' | centre {spec.centre} site {m.site} "
+                       f"frac ({', '.join(f'{x:.4f}' for x in structure[m.site].frac_coords)}) | shell {shell_string(m.composition)} CN {m.cn}"
+                       + (f" | ChemEnv {geom} CSM {csm:.3f}" if csm is not None else "")
+                       + (f" | score {m.score} (target {base['shell_text']})" if m.score else ""))
+            write_xyz(out / fname, structure, m, comment)
+            rows.append({**base, "abbrev": code, "motif_file": fname, "shell_found": shell_string(m.composition), "CN": m.cn,
+                         "n_occurrences": counts[key] if args.all_sites else sum(1 for x in matches if x.orbit == key),
+                         "n_orbits": n_orbits, "match_score": m.score, "centre_site": m.site,
+                         "chemenv_geometry": geom or "", "csm": "" if csm is None else f"{csm:.3f}",
+                         "note": ("shell composition differs from the text" if m.score else "")
+                                 or ("shell counts not in the text: nearest CN neighbours" if (spec.shell_els and not spec.shell) else "")})
+            index.append({"motif_id": spec.motif_id, "file": fname, "centre_site": m.site,
+                          "neighbour_distances": [round(d, 4) for _, _, d in m.neighbours]})
+
+    fields = ["entry_id", "motif_id", "abbrev", "motif_file", "motif_name", "kind", "centre_el", "CN_text", "shell_text", "archetype", "archetype_in_vocabulary",
+              "shell_found", "CN", "n_occurrences", "n_orbits", "match_score", "centre_site", "chemenv_geometry", "csm", "note"]
+    with (out.parent / "motif_summary.csv").open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    cov = coverage_report(structure, cov_centres, cov_shells)
+    (out / "index.json").write_text(json.dumps({"entry_id": entry_id, "cif": str(cif), "motifs": index, "coverage": cov}, indent=1))
+
+    print(f"{entry_id}: {len(structure)} sites, {len(profile.get('motifs', []))} motifs -> {out}")
+    for r in rows:
+        tag = r["motif_file"] or "(no xyz)"
+        extra = f" CSM {r['csm']} ({r['chemenv_geometry']})" if r["csm"] else ""
+        print(f"  motif {r['motif_id']:>2} {r['abbrev']:<16} {r['centre_el'] or '-':>2} CN {r['CN_text'] or '-':>5} shell {r['shell_text'] or '-':<10} -> {tag:<40} n={r['n_occurrences']}{extra} {r['note']}")
+    n = cov["n_sites"]
+    print(f"  coverage: centre {cov['covered_as_centre']}/{n} {cov['covered_as_centre_by_element']}"
+          f" | centre or shell {cov['covered_as_centre_or_shell']}/{n}"
+          + (f" | not a centre: {[(d['site'], d['element']) for d in cov['not_a_centre']]}" if cov["not_a_centre"] else "")
+          + (f" | NOT COVERED: {[(d['site'], d['element']) for d in cov['not_covered']]}" if cov["not_covered"] else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

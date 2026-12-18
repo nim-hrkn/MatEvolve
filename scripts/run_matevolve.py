@@ -33,6 +33,16 @@ generation present.  --gen N overrides any of them.
                          m_unstable / m_unknown) and the stable / >1 T counts of the seeds, of every
                          generation (selected vs unselected) and of all candidates  -> <run>/metrics.json
 
+Batch API version (configs/batch_run.yaml, llm.provider: batch -- half price, asynchronous):
+
+    batch                     fetch the results of every ended Message Batch into <run>/llm/replies/, then submit the
+                              pending requests of <run>/llm/pending/ as a new batch; --wait polls until the open batches
+                              have ended; --drive 'CMD' repeats CMD -> submit -> wait -> fetch until CMD stops asking.
+                              Any command run with llm.provider: batch stops at the next model call of every chain
+                              (loop.parallel_chains / --parallel of them) and prints what to do; e.g.
+                                  python scripts/run_matevolve.py batch --config configs/batch_run.yaml --run runs/magnet \
+                                      --drive 'python scripts/run_matevolve.py update --config configs/batch_run.yaml --run runs/magnet'
+
 Setup check:
 
     check [--llm]             versions, API key, M3GNet (matgl + weights), database and motif-group files;
@@ -47,6 +57,11 @@ The translators on their own (no database needed):
 
     structure-translate --cif FILE_OR_DIR   Structure Translate: CIF -> motif profile (+ rebuilt CIF; StructureMatcher verdict and RMSD
                                             of the rebuilt structure at ltol 0.3 / stol 0.5 / 10 deg are printed)
+                                            --xyz [csm]: also export every site-centred motif as an XYZ cluster cut from the
+                                            original CIF (xyz/*.xyz, xyz/index.json, motif_summary.csv; scripts/motif_xyz.py,
+                                            no model call; docs/MOTIF_ABBREVIATIONS.md explains the file names)
+    cost --run RUN [--by chain agent ...]   token usage and cost of the API calls of a run (usage.jsonl, written by the providers
+                                            anthropic and batch; prices: matevolve/usage.py) -- needs no --config
     motif-translate     --profile FILE      Motif Translate: motif profile (.txt / .json / design.json) -> CIF
     motif-translate     --parents A.txt B.txt   motif editing first: the design agent crosses the parent profiles
                                             (--operator CROSSOVER) into one design, which is then realized -> CIF
@@ -77,7 +92,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from matevolve.config import build_llm, build_operator, build_translator, load_yaml  # noqa: E402
 from matevolve.database import Columns, Database  # noqa: E402
-from matevolve.llm import AgentClient, NeedReply  # noqa: E402
+from matevolve.llm import AgentClient, BatchClient, NeedReply  # noqa: E402
 from matevolve.loop import LoopConfig, MatEvolve  # noqa: E402
 
 
@@ -101,7 +116,7 @@ def build(args) -> MatEvolve:
     cfg = load_yaml(Path(args.config))
     run_dir = Path(args.run)
     mark_dummy(cfg, run_dir)
-    if (cfg.get("llm") or {}).get("provider") == "agent":
+    if (cfg.get("llm") or {}).get("provider") in ("agent", "batch"):
         cfg.setdefault("llm", {}).setdefault("exchange", str(run_dir / "llm"))   # <run>/llm/{pending,replies,...}
     llm = build_llm(cfg, run_dir / "logs" / "conversations.jsonl", step="matevolve")
     translator = build_translator(cfg, llm)
@@ -163,6 +178,18 @@ def report_pending(llm, command: str) -> bool:
     pend = llm.pending()
     if not pend:
         return False
+    if isinstance(llm, BatchClient):
+        flying = llm.in_flight()
+        new = [p for p in pend if p.stem not in flying]
+        print(f"\nMODEL REPLIES NEEDED: {len(pend)} request(s) in {llm.pending_dir} -- "
+              f"{len(flying)} in {len(llm.open_batches())} open batch(es), {len(new)} not yet submitted")
+        words = shlex.split(command)
+        keep = [w for i, w in enumerate(words) if w in ("--config", "--run", "--out") or (i and words[i - 1] in ("--config", "--run", "--out"))]
+        batch_cmd = " ".join([words[0], words[1], "batch"] + [shlex.quote(w) for w in keep])
+        print(f"next:  {batch_cmd}   (submits the new requests; later fetches the results)\n"
+              f"then re-run:  {command}\n"
+              f"or let it cycle:  {batch_cmd} --drive {shlex.quote(command)}")
+        return True
     print(f"\nMODEL REPLIES NEEDED: {len(pend)} request(s) in {llm.pending_dir}")
     for req in pend:
         d = json.loads(req.read_text(encoding="utf-8"))
@@ -210,6 +237,12 @@ def check_cli(args) -> None:
              "SMOKE TEST ONLY, nothing this run produces is a result")
     elif provider == "agent":
         line("ok", "model", "llm.provider: agent -- replies are written by the Claude session running the skills (no API key needed)")
+    elif provider == "batch":
+        key_env = lcfg.get("api_key_env", "ANTHROPIC_API_KEY")
+        line("ok" if os.environ.get(key_env) else "MISSING", key_env,
+             "set -- llm.provider: batch sends the requests to the Message Batches API with 'batch'" if os.environ.get(key_env)
+             else f"export {key_env}=... (needed by 'batch', which sends the requests to the Message Batches API)")
+        ok = ok and bool(os.environ.get(key_env))
     else:
         key_env = lcfg.get("api_key_env", "ANTHROPIC_API_KEY")
         line("ok" if os.environ.get(key_env) else "MISSING", key_env,
@@ -259,7 +292,10 @@ def check_cli(args) -> None:
 
     if args.llm:
         llm = build_llm(cfg)
-        if isinstance(llm, AgentClient):
+        if isinstance(llm, BatchClient):
+            line("ok", "model", "provider 'batch': requests are collected in the exchange folder and sent with 'batch', nothing to call now")
+            llm = None
+        elif isinstance(llm, AgentClient):
             line("ok", "model", "provider 'agent': replies are written by the skill session, nothing to call")
             llm = None
         elif provider == "dummy":
@@ -317,6 +353,113 @@ Written by the loop (leave empty):
     print(f"{len(rows)} rows -> {csv_path}; fill in {col.e_hull} (and {col.mu0ms}) then run 'init'")
 
 
+def cost_cli(args) -> None:
+    """Token usage and cost of a run, from every usage.jsonl under --run (or --out); writes usage_summary.json there."""
+    from matevolve import usage
+
+    root = Path(args.out) if args.out else Path(args.run)
+    records = usage.load(root)
+    if not records:
+        raise SystemExit(f"no {usage.USAGE_FILE} under {root}: nothing was recorded. Usage is recorded by llm.provider anthropic "
+                         "(next to conversations.jsonl) and batch (in llm/); the agent transport makes no API call.")
+    if (args.price_in is None) != (args.price_out is None):
+        raise SystemExit("--price-in and --price-out go together")
+    price = (args.price_in, args.price_out) if args.price_in is not None else None
+    summary = usage.summarize(records, by=args.by, price=price)
+    print(usage.format_report(summary))
+    models = sorted({str(r.get("model", "")) for r in records})
+    if price:
+        print(f"prices: ${price[0]:g} input / ${price[1]:g} output per million tokens (given), batch responses at half price")
+    else:
+        print("prices (USD per million tokens, input / output; table of " + usage.PRICES_AS_OF + "; batch responses at half price): "
+              + ", ".join(f"{m} {'%g / %g' % usage.price_of(m) if usage.price_of(m) else 'no price'}" for m in models))
+    print("output tokens include the thinking tokens; the Anthropic Console has the billed amount.")
+    if root.is_dir():
+        (root / "usage_summary.json").write_text(json.dumps(summary, indent=1), encoding="utf-8")
+        print("->", root / "usage_summary.json")
+
+
+def batch_cli(args) -> None:
+    """Message Batches transport: fetch the ended batches, submit the pending requests (optionally wait / drive a command)."""
+    import subprocess
+    import time
+
+    cfg = load_yaml(Path(args.config))
+    if (cfg.get("llm") or {}).get("provider") != "batch":
+        raise SystemExit(f"{args.config}: llm.provider is {(cfg.get('llm') or {}).get('provider')!r}, 'batch' needs llm.provider: batch "
+                         "(configs/batch_run.yaml)")
+    exchange = (cfg.get("llm") or {}).get("exchange") or str((Path(args.out) if args.out else Path(args.run)) / "llm")
+    cfg.setdefault("llm", {})["exchange"] = exchange
+    llm = build_llm(cfg, step="batch")
+    assert isinstance(llm, BatchClient)
+
+    def fetch() -> dict:
+        c = llm.fetch()
+        if c["written"] or c["errored"]:
+            print(f"fetched: {c['written']} reply(ies) written to {llm.replies_dir}, {c['errored']} request(s) errored / expired "
+                  f"(kept pending, resubmitted; details in {llm.ledger_path})")
+        return c
+
+    def wait() -> None:
+        while llm.open_batches():
+            c = fetch()
+            if not llm.open_batches():
+                break
+            print(f"waiting: {c['processing']} request(s) in {len(llm.open_batches())} batch(es) still processing; "
+                  f"next check in {args.poll}s")
+            time.sleep(args.poll)
+
+    def submit() -> None:
+        try:
+            bid = llm.submit()
+        except TypeError as exc:                       # the SDK found no credentials
+            raise SystemExit(f"cannot submit the batch: {exc}\n"
+                             f"sign in with 'ant auth login' (Claude Console account) or export {(cfg.get('llm') or {}).get('api_key_env', 'ANTHROPIC_API_KEY')}=...") from None
+        if bid:
+            print(f"submitted batch {bid}: {len(llm.in_flight())} request(s) in flight ({llm.ledger_path})")
+
+    if args.drive:
+        rounds = 0
+        while True:
+            print(f"--- round {rounds}: {args.drive}")
+            res = subprocess.run(shlex.split(args.drive))
+            if res.returncode != 0:
+                raise SystemExit(f"the driven command exited with {res.returncode}; stopping")
+            if not llm.pending():
+                print("the command no longer asks for model replies -- done")
+                return
+            submit()
+            wait()
+            rounds += 1
+        return
+    if args.wait:
+        wait()
+    else:
+        fetch()
+    submit()
+    flying, pend = llm.in_flight(), llm.pending()
+    print(f"status: {len(pend)} pending request(s), {len(flying)} in {len(llm.open_batches())} open batch(es), "
+          f"{len(pend) - len(flying)} unsubmitted")
+    if llm.open_batches():
+        print(f"later: python scripts/run_matevolve.py batch --config {shlex.quote(str(args.config))} "
+              + (f"--out {shlex.quote(str(args.out))}" if args.out else f"--run {shlex.quote(str(args.run))}")
+              + "   (fetches the results once the batch has ended; add --wait to block until then)")
+
+
+def export_motif_xyz(sdir: Path, cif: Path, mode: str) -> None:
+    """--xyz: write <sdir>/xyz/*.xyz, xyz/index.json and <sdir>/motif_summary.csv with scripts/motif_xyz.py.
+
+    Deterministic post-processing of files already on disk (profile.json + the original CIF): no model call,
+    so it adds no request to the agent / batch exchange and does not change the replay.
+    """
+    if not (sdir / "profile.json").is_file():
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import motif_xyz
+
+    motif_xyz.main(["--profile", str(sdir), "--cif", str(cif)] + (["--csm"] if mode == "csm" else []))
+
+
 def translate_cli(args) -> None:
     """structure-translate / motif-translate on files, without the database."""
     from pymatgen.core import Structure
@@ -331,6 +474,7 @@ def translate_cli(args) -> None:
     translator = build_translator(cfg, llm)
 
     if args.step == "structure-translate":
+        xyz = getattr(args, "xyz", None)
         src = Path(args.cif)
         cifs = sorted(src.glob("*.cif")) if src.is_dir() else [src]
         for cif in cifs:
@@ -338,6 +482,8 @@ def translate_cli(args) -> None:
             sdir = out / cif.stem
             if (sdir / "summary.json").is_file():
                 print(f"{cif.stem}: done earlier -> {sdir}")
+                if xyz and not (sdir / "xyz" / "index.json").is_file():
+                    export_motif_xyz(sdir, cif, xyz)
                 continue
             if isinstance(llm, AgentClient):
                 llm.chain = cif.stem
@@ -356,6 +502,8 @@ def translate_cli(args) -> None:
                 d = rmsd(s, res.rebuilt)
                 line += f" match={structures_match(s, res.rebuilt, REPORT_TOLERANCES)} rmsd={d if d is None else round(d, 3)}"
             print(line, "->", sdir)
+            if xyz:
+                export_motif_xyz(sdir, cif, xyz)
         report_pending(llm, f"python scripts/run_matevolve.py structure-translate --config {args.config} --cif {shlex.quote(str(args.cif))} --out {shlex.quote(str(out))}")
         return
 
@@ -427,14 +575,17 @@ def translate_cli(args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("step", choices=["check", "init", "generate", "rank", "update", "score", "template", "structure-translate", "motif-translate"])
-    ap.add_argument("--config", required=True)
+    ap.add_argument("step", choices=["check", "init", "generate", "rank", "update", "score", "template", "structure-translate", "motif-translate", "batch", "cost"])
+    ap.add_argument("--config", help="the run's YAML configuration (every command except cost)")
     ap.add_argument("--run", default="runs/matevolve", help="run directory (gen_XX/, translate/, logs/)")
     ap.add_argument("--database", help="path of data.csv (default: database.csv in the config)")
     ap.add_argument("--gen", type=int, help="override the generation number detected from the database (generate / rank / update)")
     ap.add_argument("--grid-search-alpha", action="store_true", help="score: re-select the ERS alpha by cross-validation")
     ap.add_argument("--score", action="store_true", help="update: also write the ERS report")
     ap.add_argument("--cif", help="structure-translate: a CIF file or a folder of CIFs")
+    ap.add_argument("--xyz", nargs="?", const="plain", choices=["plain", "csm"],
+                    help="structure-translate: also write xyz/*.xyz, xyz/index.json and motif_summary.csv per structure "
+                         "(scripts/motif_xyz.py; 'csm' adds the ChemEnv continuous symmetry measures)")
     ap.add_argument("--profile", help="motif-translate: a motif profile (<id>.txt, <id>.profile.json or design.json)")
     ap.add_argument("--parents", nargs="+", help="motif-translate: two (or more) parent profiles -> the design agent edits them "
                                                  "into one offspring design (--operator), which is then realized")
@@ -444,9 +595,21 @@ def main() -> None:
     ap.add_argument("--cifs", help="template: folder of CIFs to list in data.csv (copied into the database folder)")
     ap.add_argument("--force", action="store_true", help="template: overwrite an existing data.csv")
     ap.add_argument("--llm", action="store_true", help="check: also send one short message to the model")
-    ap.add_argument("--parallel", type=int, default=None, help="agent transport: chains advanced per run (default loop.parallel_chains)")
+    ap.add_argument("--parallel", type=int, default=None, help="agent / batch transport: chains advanced per run (default loop.parallel_chains)")
+    ap.add_argument("--wait", action="store_true", help="batch: poll until every open batch has ended before fetching")
+    ap.add_argument("--poll", type=int, default=60, help="batch --wait / --drive: seconds between status checks (default 60)")
+    ap.add_argument("--drive", metavar="CMD", help="batch: repeat CMD -> submit -> wait -> fetch until CMD asks for no more replies")
+    ap.add_argument("--by", nargs="+", default=["chain"], choices=["chain", "agent", "step", "model", "mode", "batch"],
+                    help="cost: one row per value of these keys (default chain = structure / design step)")
+    ap.add_argument("--price-in", type=float, help="cost: USD per million input tokens (default: the table in matevolve/usage.py)")
+    ap.add_argument("--price-out", type=float, help="cost: USD per million output tokens")
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args()
+    if args.step == "cost":
+        cost_cli(args)
+        return
+    if not args.config:
+        ap.error("--config is required")
     import warnings
     warnings.filterwarnings("ignore", message="Issues encountered while parsing CIF")   # pymatgen rounding notices
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -456,6 +619,9 @@ def main() -> None:
         return
     if args.step == "template":
         template_cli(args)
+        return
+    if args.step == "batch":
+        batch_cli(args)
         return
     if args.step in ("structure-translate", "motif-translate"):
         if not (args.cif if args.step == "structure-translate" else (args.profile or args.parents)):
