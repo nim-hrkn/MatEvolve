@@ -196,3 +196,40 @@ def test_cshm_with_cells_of_different_size():
     b = a.copy()
     b.make_supercell([2, 1, 1])
     assert cshm(a, b) is not None and cshm(a, b) < 1e-8 and abs(cshm(a, b) - cshm(b, a)) < 1e-8
+
+
+def test_motif_xyz_element_selected_shell():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("motif_xyz", ROOT / "scripts" / "motif_xyz.py")
+    mx = importlib.util.module_from_spec(spec)
+    sys.modules["motif_xyz"] = mx
+    spec.loader.exec_module(mx)
+    nb = lambda el, d, k: (el, None, d, k, [0, 0, 0])
+    # a B centre: 4 Co, then one B, then 4 Y, four more B, and a fifth Y (the text counts 4 Co + 5 Y, B...B non-bonded)
+    nbrs = [nb("Co", 2.0, k) for k in range(4)] + [nb("B", 2.87, 4)] + [nb("Y", 2.89, k) for k in range(5, 9)] \
+        + [nb("B", 3.11, k) for k in range(9, 13)] + [nb("Y", 3.28, 13)]
+    shell = mx._element_selected(nbrs, {"Co": 4, "Y": 5})
+    assert shell is not None and [t[3] for t in shell] == [0, 1, 2, 3, 5, 6, 7, 8, 13]
+    # a nearer atom of a stated element is left out: the count of the text does not fit the site
+    nbrs = [nb("Co", 2.5, k) for k in range(6)] + [nb("Co", 2.877, k) for k in range(6, 9)] + [nb("Y", 2.8771, k) for k in range(9, 12)]
+    assert mx._element_selected(nbrs, {"Co": 6, "Y": 3}) is None
+    assert mx._element_selected(nbrs, {"Co": 6, "Y": 5}) is None        # not that many Y within the cutoff
+
+
+def test_motif_xyz_count_ranges_and_boundary_ties():
+    mx = sys.modules.get("motif_xyz")
+    if mx is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("motif_xyz", ROOT / "scripts" / "motif_xyz.py")
+        mx = importlib.util.module_from_spec(spec)
+        sys.modules["motif_xyz"] = mx
+        spec.loader.exec_module(mx)
+    m = mx.parse_motif({"motif_id": 10, "description_standardized":
+                        "A [polyhedron] of [center] Co, [vertex] Co, [vertex] Y in [distorted-cuboctahedral] coordination "
+                        "with [high CN] 11–12, [binary shell] of 8 Co + 3–4 Y, [0D] [vertex-sharing]."})
+    assert m.shell == {"Co": 8, "Y": 4} and m.lo("Y") == 3 and m.lo("Co") == 8 and m.shell_text == "Co8Y3-4"
+    assert sorted(mx._shell_spec(m)[1]) == [11, 12]
+    nb = lambda el, d, k: (el, None, d, k, [0, 0, 0])
+    for d, ok in ((2.9999, False), (3.0, False), (3.0001, False), (3.2, True)):      # a stated element tied with the last shell atom
+        got = mx._element_selected([nb("Co", 2.0, 0), nb("B", 2.5, 1), nb("Co", d, 3), nb("Y", 3.0, 2)], {"Co": 1, "Y": 1})
+        assert (got is not None) is ok, d

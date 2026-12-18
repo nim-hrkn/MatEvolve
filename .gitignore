@@ -20,3 +20,6 @@ database/
 *.zip
 *.tar.gz
 local/
+
+# agent bulletin board (local discussion, not part of the code)
+communication/

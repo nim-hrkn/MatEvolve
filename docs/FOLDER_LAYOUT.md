@@ -104,7 +104,8 @@ runs/<name>/structure_translate/{annotation_status.csv, motif_summary_all.csv}  
         original over the whole cell (geometry.rmsd / geometry.cshm; CShM = Eq. S5 of the paper's SI S4.2, correspondence from StructureMatcher)
         summary.json "coverage" {recall, precision}: the accepted (or last) attempt
         motif_summary.csv columns added by --xyz: orbit_id, orbit_representative_site, representative_file, shell_rule
-        (nearest | element_filtered), shell_gap_A, cn_cuts_tie; n_orbits = symmetry orbits among the matching sites;
+        (nearest | element_selected | element_filtered), nearest_shell_found, nearest_match_score, n_skipped_nearer,
+        skipped_nearer, shell_gap_A, cn_cuts_tie; n_orbits = symmetry orbits among the matching sites;
         xyz_coverage also holds motifs_shell_mismatch, n_sites_shell_mismatch, motifs_element_filtered,
         centre(_or_shell)_nearest_shell_only, motifs_cn_cuts_tie; xyz/index.json "cn_tie_check" lists the sites
         --xyz also adds "xyz_coverage" {n_sites, centre, centre_or_shell, not_covered, motifs_without_xyz} to summary.json;

@@ -475,7 +475,17 @@ python scripts/run_matevolve.py cost --run runs/st --by chain           # tokens
   - `index.json` → `occurrences`: every matching site with its orbit (`orbit_id` = lowest site index of the spglib
     orbit, symprec 0.1 Å), the orbit representative and its file, and the shell atoms as cell-site indices
     (0-based, order of the CIF) with their periodic images, in the order of the XYZ file.
-  - `match_score` ≠ 0: the shell cut at the site differs from the shell the text states (the cut follows the text's
+  - `shell_rule = nearest`: the shell is the stated number of nearest atoms. If that shell differs from the text but
+    the text's shell is obtained by taking, for each stated element, its stated number of nearest atoms, and every
+    nearer atom left out belongs to an element the text keeps out of the shell (e.g. B···B contacts a text calls
+    non-bonded around a B centre with a Co + Y shell), the text's shell is exported: `shell_rule = element_selected`,
+    `match_score = 0`, the atoms left out in `skipped_nearer`, the distance-ordered shell in `nearest_shell_found` /
+    `nearest_match_score`. What this establishes is only that the stated counts can be realized at the site without
+    leaving out a nearer (or equidistant) atom of a stated element; whether the text meant to exclude the other
+    element, and whether that is chemically sound, is not decided here. Counts given as a range ("3–4 Y") match any
+    value of the range.
+  - `match_score` ≠ 0: the shell cut at the site differs from the shell the text states and a nearer atom of a stated
+    element would have to be left out to obtain it, i.e. the text's count does not fit the site (the cut follows the text's
     counts, so a wrong coordination number in the text selects a wrong site). `shell_rule = element_filtered`: only
     the elements the text names were counted, nearer atoms of other elements are left out; no ChemEnv value is
     given and the coverage is also reported without these motifs. `cn_cuts_tie` / `cn_tie_check`: the stated

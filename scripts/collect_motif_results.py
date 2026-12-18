@@ -27,7 +27,7 @@ from typing import Dict, List, Optional, Sequence
 
 STATUS_FIELDS = ["entry_id", "status", "accepted", "n_attempts", "n_motifs", "recall", "precision", "structure_match", "rmsd_A", "cshm",
                  "n_sites_input", "n_sites", "n_sites_centre", "n_sites_centre_or_shell", "n_sites_not_covered", "n_motifs_without_xyz",
-                 "n_motifs_shell_mismatch", "n_sites_shell_mismatch", "n_motifs_element_filtered", "n_sites_centre_nearest_shell_only", "n_sites_centre_or_shell_nearest_shell_only",
+                 "n_motifs_shell_mismatch", "n_sites_shell_mismatch", "n_motifs_element_selected", "n_sites_element_selected", "n_motifs_element_filtered", "n_sites_centre_nearest_shell_only", "n_sites_centre_or_shell_nearest_shell_only",
                  "n_motifs_cn_cuts_tie", "n_xyz_files", "model", "cif_sha256"]
 
 
@@ -59,6 +59,8 @@ def status_row(sdir: Path) -> Dict[str, object]:
             "n_motifs_without_xyz": len(cov["motifs_without_xyz"]) if "motifs_without_xyz" in cov else "",
             "n_motifs_shell_mismatch": len(cov["motifs_shell_mismatch"]) if "motifs_shell_mismatch" in cov else "",
             "n_sites_shell_mismatch": cov.get("n_sites_shell_mismatch", ""),
+            "n_motifs_element_selected": len(cov["motifs_element_selected"]) if "motifs_element_selected" in cov else "",
+            "n_sites_element_selected": cov.get("n_sites_element_selected", ""),
             "n_xyz_files": len(list((sdir / "xyz").glob("*.xyz"))) if (sdir / "xyz").is_dir() else "",
             "cif_sha256": (summary.get("input") or {}).get("cif_sha256", "")
                           or (json.loads(index.read_text(encoding="utf-8")).get("cif_sha256", "") if index.is_file() else "")}
