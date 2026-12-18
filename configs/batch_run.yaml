@@ -9,7 +9,7 @@ llm:                                   # BATCH API VERSION: every model call of 
                                        # stops at the next model call of every chain; 'batch' submits / fetches; re-run the
                                        # command. Everything else is identical to magnet_run.yaml.
   provider: batch                      # anthropic | openai | agent | batch | dummy
-  model: claude-fable-5                # API identifier of the model
+  model: claude-fable-5-2              # API identifier of the model (Fable 5.2; the reported runs used claude-fable-5, see magnet_run.yaml)
   temperature: 0.5                     # sampling temperature; not sent to models that reject it (Fable 5.x, Opus 4.7+, ...: model default)
   max_tokens: 16000                    # reply budget per call (a CIF of 100 atoms needs several thousand tokens)
   api_key_env: ANTHROPIC_API_KEY       # environment variable holding the API key (never written in this file)
