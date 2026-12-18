@@ -272,11 +272,16 @@ def cshm(s1: Structure, s2: Structure, tolerances: Optional[Dict[str, float]] = 
     periodic structures (as for :func:`rmsd`), and each atom of ``s2`` is taken at its periodic image nearest
     to its partner, so the point set is the cell of ``s1`` as given.  The paper computed the values with SHAPE
     and cosymlib, which also minimize over the correspondence; small differences are therefore possible.
-    None if no correspondence is found or the cells hold different numbers of atoms.
+    If the cells hold different numbers of atoms (the rebuilt structure is reduced to its primitive cell), the
+    smaller one is expanded to the supercell that matches the larger one, and the measure is taken over the
+    larger cell; the formula is symmetric in the two point sets once translation, rotation and scale are
+    minimized.  None if no correspondence is found.
     """
     tol = tolerances or RMSD_TOLERANCES
+    if len(s1) < len(s2):
+        s1, s2 = s2, s1
     try:
-        sm = StructureMatcher(primitive_cell=False, scale=True, attempt_supercell=False, **tol)
+        sm = StructureMatcher(primitive_cell=False, scale=True, attempt_supercell=len(s1) != len(s2), **tol)
         s2l = sm.get_s2_like_s1(s1, s2)
     except Exception:
         return None

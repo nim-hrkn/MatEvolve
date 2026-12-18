@@ -549,6 +549,13 @@ def translate_cli(args) -> None:
                           f"(recorded {old}, now {source}); move that folder away or use another --out")
                     continue
                 print(f"{cif.stem}: done earlier -> {sdir}")
+                done = json.loads((sdir / "summary.json").read_text())
+                fid = done.get("fidelity")
+                if fid and fid.get("cshm") is None and (sdir / "rebuilt.cif").is_file():
+                    c = cshm(s, Structure.from_file(sdir / "rebuilt.cif"))     # no model call: a value left open earlier
+                    if c is not None:
+                        fid["cshm"] = round(c, 4)
+                        (sdir / "summary.json").write_text(json.dumps(done, indent=1))
                 if xyz and not (sdir / "xyz" / "index.json").is_file():
                     export_motif_xyz(sdir, cif, xyz)
                 continue

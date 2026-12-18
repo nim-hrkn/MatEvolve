@@ -186,3 +186,13 @@ def test_read_cif_keeps_the_coordinates_of_the_file(tmp_path):
     f.write_text(s.to(fmt="cif"))
     assert abs(read_cif(f).frac_coords[0][0] - 0.33331) < 1e-7           # pymatgen's default would snap it to 1/3
     assert abs(Structure.from_file(f).frac_coords[0][0] - 1 / 3) < 1e-7
+
+
+def test_cshm_with_cells_of_different_size():
+    from pymatgen.core import Lattice, Structure
+    from matevolve.geometry import cshm
+
+    a = Structure(Lattice.hexagonal(5.0, 8.0), ["Y", "Co", "Co"], [[0, 0, 0], [1 / 3, 2 / 3, 0.25], [2 / 3, 1 / 3, 0.75]])
+    b = a.copy()
+    b.make_supercell([2, 1, 1])
+    assert cshm(a, b) is not None and cshm(a, b) < 1e-8 and abs(cshm(a, b) - cshm(b, a)) < 1e-8

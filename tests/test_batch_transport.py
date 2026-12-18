@@ -151,3 +151,52 @@ def test_config_builds_batch_client(tmp_path):
     llm = LLMConfig(provider="batch", exchange=str(tmp_path / "x"), model="m", max_tokens=99).build()
     assert isinstance(llm, BatchClient) and llm.max_tokens == 99 and llm.model == "m"
     assert (tmp_path / "x" / "pending").is_dir()
+
+
+class CutOffBatches:
+    """Every result is cut off at the output budget: empty first, then with some text."""
+
+    def __init__(self):
+        self.batches, self.n = {}, 0
+
+    def create(self, requests):
+        self.n += 1
+        self.batches[f"b{self.n}"] = list(requests)
+        return SimpleNamespace(id=f"b{self.n}", processing_status="in_progress")
+
+    def retrieve(self, bid):
+        return SimpleNamespace(id=bid, processing_status="ended")
+
+    def results(self, bid):
+        for r in self.batches[bid]:
+            text = "" if bid == "b1" else "data_x\n_cell_length_a 3.0\nFe1 Fe 0.0 0."
+            msg = SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], stop_reason="max_tokens",
+                                  usage=SimpleNamespace(input_tokens=10, output_tokens=100))
+            yield SimpleNamespace(custom_id=r["custom_id"], result=SimpleNamespace(type="succeeded", message=msg))
+
+
+def test_reply_cut_off_at_the_budget_is_not_used_and_given_up_after_two_tries(tmp_path):
+    from matevolve.llm import BatchClient, NeedReply, ReplyUnavailable
+
+    client = BatchClient(tmp_path / "llm", model="some-model", max_tokens=100)
+    client._api = CutOffBatches()
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+    rid = client.request_id(messages)
+    for _ in range(2):                                   # empty, then truncated: neither becomes a reply
+        try:
+            client.complete(messages)
+        except NeedReply:
+            pass
+        assert client.submit() is not None
+        client.fetch()
+        assert not (client.replies_dir / f"{rid}.txt").exists()
+    assert (client.exchange / "failed" / f"{rid}.txt").is_file() and not client.pending()
+    assert client.submit() is None                       # not sent a third time
+    try:
+        client.complete(messages)
+    except ReplyUnavailable as exc:
+        assert "2 tries" in str(exc)
+    else:
+        raise AssertionError("ReplyUnavailable expected")
+    assert [e for b in client.ledger()["batches"] for e in b["errors"].values()] == [
+        "empty reply (stop_reason='max_tokens')", "truncated reply (stop_reason='max_tokens')"]

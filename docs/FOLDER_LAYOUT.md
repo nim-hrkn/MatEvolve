@@ -94,6 +94,7 @@ runs/<name>/
 ```
 runs/<name>/structure_translate/<sid>/{<sid>.txt, profile.json, rebuilt.cif, attempts.json, summary.json}
 runs/<name>/structure_translate/<sid>/{motif_summary.csv, xyz/*.xyz, xyz/index.json}    only with --xyz (scripts/motif_xyz.py)
+runs/<name>/llm/failed/<id>.{txt,json}       batch transport: a request given up after two empty / cut-off replies (reason, request)
 runs/<name>/structure_translate/run_conditions.json      code commit, model, settings, tolerances, commands run on the folder
 runs/<name>/structure_translate/{annotation_status.csv, motif_summary_all.csv}    scripts/collect_motif_results.py --root <folder>
         xyz/index.json "occurrences": every matching site of every motif with its orbit, shell site numbers (0-based, CIF order)

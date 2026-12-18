@@ -84,7 +84,18 @@ def _split_system(messages: Sequence[Message]):
 
 
 class EmptyReply(RuntimeError):
-    """The model returned no text; treated as a transient error and retried."""
+    """The model returned no text, or text cut off at the output budget; treated as a transient error and retried."""
+
+
+class ReplyUnavailable(EmptyReply):
+    """No usable reply after the allowed number of tries (empty, or cut off at ``max_tokens``).
+
+    Not transient: asking again costs the full output budget each time.  The translation loops count the
+    attempt as failed and go on; nothing of the unusable reply is used.
+    """
+
+
+MAX_UNUSABLE_REPLIES = 2    # batch transport: tries of one request that may come back empty / cut off before it is given up
 
 
 class AnthropicClient(LLMClient):
@@ -160,8 +171,9 @@ class AnthropicClient(LLMClient):
             try:
                 resp = self._client.messages.create(**kwargs)
                 text = "".join(block.text for block in resp.content if getattr(block, "type", "") == "text").strip()
-                self.last_usages.append((getattr(resp, "usage", None), bool(text)))     # billed even if empty
-                if text:
+                cut = getattr(resp, "stop_reason", None) == "max_tokens"      # cut off at the budget: not a complete reply
+                self.last_usages.append((getattr(resp, "usage", None), bool(text) and not cut))     # billed even if unused
+                if text and not cut:
                     return text
                 # no text block (e.g. the model stopped before writing any): a transient failure, retried below
                 raise EmptyReply(f"empty reply (stop_reason={getattr(resp, 'stop_reason', None)!r}, "
@@ -338,6 +350,9 @@ class AgentClient(LLMClient):
                 if pend.is_file():
                     pend.unlink()
                 return reply
+        failed = self.exchange / "failed" / f"{rid}.txt"
+        if failed.is_file():                    # given up by the transport (BatchClient): the same answer on every replay
+            raise ReplyUnavailable(failed.read_text(encoding="utf-8").strip() or "no usable reply")
         req = self.pending_dir / f"{rid}.json"
         if not req.is_file():
             system = next((m["content"] for m in messages if m["role"] == "system"), "")
@@ -440,6 +455,24 @@ class BatchClient(AgentClient):
         flying = self.in_flight()
         return [p for p in self.pending() if p.stem not in flying and not (self.replies_dir / f"{p.stem}.txt").is_file()]
 
+    # -- requests the model does not answer within the budget --------------------
+    UNUSABLE = ("empty reply", "truncated reply")
+
+    def unusable_count(self, rid: str, ledger: Optional[Dict[str, object]] = None) -> int:
+        """How often request ``rid`` came back empty or cut off at ``max_tokens`` (each one billed)."""
+        ledger = ledger or self.ledger()
+        return sum(1 for b in ledger["batches"] if str((b.get("errors") or {}).get(rid, "")).startswith(self.UNUSABLE))
+
+    def give_up(self, rid: str, reason: str) -> None:
+        """Stop asking: ``failed/<rid>.txt`` makes ``complete`` raise :class:`ReplyUnavailable` for this request."""
+        d = self.exchange / "failed"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{rid}.txt").write_text(reason, encoding="utf-8")
+        pend = self.pending_dir / f"{rid}.json"
+        if pend.is_file():
+            pend.rename(d / f"{rid}.json")          # kept for the record, no longer pending
+        log.warning("request %s given up: %s", rid, reason)
+
     # -- requests -----------------------------------------------------------
     def params(self, request: Dict[str, object], temperature_unsupported: bool = False) -> Dict[str, object]:
         """The Messages API parameters of one request file."""
@@ -452,10 +485,14 @@ class BatchClient(AgentClient):
 
     def submit(self) -> Optional[str]:
         """Send every unsubmitted pending request as one batch; returns the batch id (None if nothing to send)."""
+        ledger = self.ledger()
+        for path in self.unsubmitted():             # unusable too often already (e.g. counted before the limit existed)
+            n = self.unusable_count(path.stem, ledger)
+            if n >= MAX_UNUSABLE_REPLIES:
+                self.give_up(path.stem, f"no usable reply in {n} tries (empty or cut off at max_tokens={self.max_tokens})")
         paths = self.unsubmitted()
         if not paths:
             return None
-        ledger = self.ledger()
         requests, ids = [], []
         for path in paths:
             d = json.loads(path.read_text(encoding="utf-8"))
@@ -494,15 +531,21 @@ class BatchClient(AgentClient):
                 rid, kind = result.custom_id, result.result.type
                 if kind == "succeeded":
                     text = "".join(b.text for b in result.result.message.content if getattr(b, "type", "") == "text").strip()
-                    self._record_usage(rid, entry["id"], result.result.message, bool(text))     # billed even if empty
-                    if text:
+                    stop = getattr(result.result.message, "stop_reason", None)
+                    cut = stop == "max_tokens"              # cut off at the budget: never used, even if some text came
+                    self._record_usage(rid, entry["id"], result.result.message, bool(text) and not cut)   # billed either way
+                    if text and not cut:
                         (self.replies_dir / f"{rid}.txt").write_text(text, encoding="utf-8")
                         pend = self.pending_dir / f"{rid}.json"
                         if pend.is_file():
                             pend.unlink()                           # answered: no longer pending
                         counts["written"] += 1
                         continue
-                    errors[rid] = f"empty reply (stop_reason={getattr(result.result.message, 'stop_reason', None)!r})"
+                    errors[rid] = f"{'truncated' if text else 'empty'} reply (stop_reason={stop!r})"
+                    entry["errors"] = errors                # counted below together with the earlier batches
+                    n = self.unusable_count(rid, ledger)
+                    if n >= MAX_UNUSABLE_REPLIES:
+                        self.give_up(rid, f"no usable reply in {n} tries (empty or cut off at max_tokens={self.max_tokens})")
                 elif kind == "errored":
                     err = result.result.error.error
                     errors[rid] = f"{getattr(err, 'type', 'error')}: {getattr(err, 'message', '')}"

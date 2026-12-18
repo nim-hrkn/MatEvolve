@@ -44,6 +44,7 @@ from .agents import CIF2Text, CoverageJudge, CoverageReport, Text2CIF
 from .geometry import ACCEPT_TOLERANCES, structures_match
 from .profile import DesignConcept, MotifProfile
 
+from .llm import EmptyReply   # no usable model reply (empty / cut off at the output budget): the attempt fails
 log = logging.getLogger(__name__)
 
 TRANSLATE_BUDGET = 5   # Structure Translate: outer attempts
@@ -155,12 +156,20 @@ class Translator:
             log.info("StructureTranslate %s attempt %d/%d", source or "", i, self.translate_budget)
             try:
                 profile = self.cif2text.translate(structure, feedback=feedback, source=source)
-            except ValueError as exc:                      # no motifs / standardization failed
+            except (ValueError, EmptyReply) as exc:        # no motifs / standardization failed / no usable reply
                 log.warning("StructureTranslate %s attempt %d: CIF2Text failed (%s)", source or "", i, exc)
                 attempts.append(TranslateAttempt(i, None, None, None, None, None, f"CIF2Text failed: {exc}"))
                 continue
             last_profile = profile
-            gen = self.text2cif.generate(profile.composition, profile.text_description())
+            try:
+                gen = self.text2cif.generate(profile.composition, profile.text_description())
+            except EmptyReply as exc:                      # the model wrote no structure within its output budget
+                log.warning("StructureTranslate %s attempt %d: Text2CIF gave no usable reply (%s)", source or "", i, exc)
+                fb = "no structure could be written from the profile within the output budget of the model; " \
+                     "state the motif geometry, coordination and stacking more concretely"
+                attempts.append(TranslateAttempt(i, profile.to_dict(), None, None, None, None, fb))
+                feedback = fb
+                continue
             if not gen.ok:
                 fb = "the profile could not be realized as a valid crystal (CIF validity failed in every attempt); " \
                      "state the motif geometry, coordination and stacking more concretely"
@@ -171,12 +180,18 @@ class Translator:
             last_rebuilt = s_prime
             try:
                 t_prime = self.cif2text.translate(s_prime, source=f"{source or 'S'}:rebuilt")
-            except ValueError as exc:
+            except (ValueError, EmptyReply) as exc:
                 fb = f"the rebuilt structure could not be re-profiled ({exc})"
                 attempts.append(TranslateAttempt(i, profile.to_dict(), s_prime.to(fmt="cif"), None, None, None, fb))
                 feedback = None                            # not the profile's fault: retry the same design
                 continue
-            cov = self.coverage.compare(profile, t_prime)
+            try:
+                cov = self.coverage.compare(profile, t_prime)
+            except EmptyReply as exc:
+                fb = f"the coverage of the profile could not be judged ({exc})"
+                attempts.append(TranslateAttempt(i, profile.to_dict(), s_prime.to(fmt="cif"), t_prime.to_dict(), None, None, fb))
+                feedback = None
+                continue
             matched = structures_match(structure, s_prime, self.matcher_tolerances) if cov.passed else None
             if cov.passed and matched:
                 attempts.append(TranslateAttempt(i, profile.to_dict(), s_prime.to(fmt="cif"), t_prime.to_dict(), cov.to_dict(), True))
@@ -206,7 +221,12 @@ class Translator:
         attempts: List[RealizeAttempt] = []
         for j in range(1, self.realize_budget + 1):
             log.info("MotifTranslate %s attempt %d/%d", design.composition, j, self.realize_budget)
-            gen = session.generate(feedback)
+            try:
+                gen = session.generate(feedback)
+            except EmptyReply as exc:                      # no usable reply within the output budget
+                attempts.append(RealizeAttempt(j, None, None, None, None, [], f"no usable model reply: {exc}"))
+                feedback = None
+                continue
             issues = [a.issue for a in gen.attempts if a.issue]
             if not gen.ok:
                 attempts.append(RealizeAttempt(j, None, None, None, None, issues, "no valid CIF"))
@@ -215,12 +235,17 @@ class Translator:
             s_off = gen.structure
             try:
                 t_prime = self.cif2text.translate(s_off, source=f"design:{design.composition}")
-            except ValueError as exc:                      # re-profiling failed: the attempt is not accepted
+            except (ValueError, EmptyReply) as exc:        # re-profiling failed: the attempt is not accepted
                 log.warning("MotifTranslate %s attempt %d: CIF2Text failed (%s)", design.composition, j, exc)
                 attempts.append(RealizeAttempt(j, gen.cif_raw, s_off.to(fmt="cif"), None, None, issues, f"CIF2Text failed: {exc}"))
                 feedback = None
                 continue
-            cov = self.coverage.compare(target, t_prime)
+            try:
+                cov = self.coverage.compare(target, t_prime)
+            except EmptyReply as exc:
+                attempts.append(RealizeAttempt(j, gen.cif_raw, s_off.to(fmt="cif"), t_prime.to_dict(), None, issues, f"coverage not judged: {exc}"))
+                feedback = None
+                continue
             if cov.passed:
                 attempts.append(RealizeAttempt(j, gen.cif_raw, s_off.to(fmt="cif"), t_prime.to_dict(), cov.to_dict(), issues))
                 t_prime.meta.update({"design": design.to_dict(), "accepted_attempt": j,
