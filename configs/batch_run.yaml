@@ -10,7 +10,7 @@ llm:                                   # BATCH API VERSION: every model call of 
                                        # command. Everything else is identical to magnet_run.yaml.
   provider: batch                      # anthropic | openai | agent | batch | dummy
   model: claude-fable-5                # API identifier of the model
-  temperature: 0.5                     # sampling temperature; dropped (model default) if the model's API rejects it
+  temperature: 0.5                     # sampling temperature; not sent to models that reject it (Fable 5.x, Opus 4.7+, ...: model default)
   max_tokens: 16000                    # reply budget per call (a CIF of 100 atoms needs several thousand tokens)
   api_key_env: ANTHROPIC_API_KEY       # environment variable holding the API key (never written in this file)
   # exchange: runs/<run>/llm           # default: <run>/llm (pending/ requests, replies/ results, batches.json ledger)

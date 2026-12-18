@@ -114,8 +114,20 @@ def test_errored_requests_stay_pending_and_are_resubmitted(tmp_path, bcc_fe):
     assert (client.replies_dir / f"{rid}.txt").is_file() and not client.pending()
 
 
+def test_temperature_not_sent_to_models_that_reject_it(tmp_path):
+    from matevolve.llm import accepts_temperature
+
+    request = {"messages": [{"role": "user", "content": "x"}]}
+    for model in ("claude-fable-5-2", "claude-fable-5", "claude-opus-5-5", "claude-sonnet-5-5"):
+        assert not accepts_temperature(model)
+        assert "temperature" not in BatchClient(tmp_path / model, model=model, temperature=0.5).params(request)
+    for model in ("claude-sonnet-4-6", "claude-haiku-4-5", "some-model"):
+        assert accepts_temperature(model)
+        assert BatchClient(tmp_path / model, model=model, temperature=0.5).params(request)["temperature"] == 0.5
+
+
 def test_temperature_dropped_when_rejected(tmp_path, bcc_fe):
-    client = BatchClient(tmp_path / "llm", temperature=0.5)
+    client = BatchClient(tmp_path / "llm", model="some-model", temperature=0.5)      # a model not in NO_TEMPERATURE_MODELS
     translator = Translator(CIF2Text(client), Text2CIF(client, prerelax=False), CoverageJudge(client))
     with pytest.raises(NeedReply):
         translator.structure_translate(bcc_fe, source="fe")

@@ -36,6 +36,22 @@ log = logging.getLogger(__name__)
 DEFAULT_MODEL = "claude-fable-5"
 DEFAULT_TEMPERATURE = 0.5
 
+#: Model families whose Messages API rejects a sampling temperature (400 "temperature: Extra inputs are not
+#: permitted"): the parameter is not sent to them at all.  A model that is not listed and rejects it anyway is
+#: still handled at run time (the request is repeated without the parameter).
+NO_TEMPERATURE_MODELS = ("claude-fable-5", "claude-mythos-5", "claude-opus-5", "claude-opus-4-8", "claude-opus-4-7",
+                         "claude-sonnet-5", "claude-haiku-5-5")
+_no_temperature_reported = set()
+
+
+def accepts_temperature(model: str) -> bool:
+    """False for the models of ``NO_TEMPERATURE_MODELS`` (the family id itself or a longer id of that family)."""
+    fixed = any(model == m or model.startswith(m + "-") for m in NO_TEMPERATURE_MODELS)
+    if fixed and model not in _no_temperature_reported:
+        _no_temperature_reported.add(model)
+        log.info("%s does not accept a sampling temperature: the parameter is not sent (model default sampling)", model)
+    return not fixed
+
 
 class LLMClient(ABC):
     """Minimal chat interface shared by every agent."""
@@ -133,7 +149,7 @@ class AnthropicClient(LLMClient):
         )
         if system:
             kwargs["system"] = system
-        if t is not None and not self._temperature_unsupported:
+        if t is not None and not self._temperature_unsupported and accepts_temperature(self.model):
             if self._supports_temperature_kwarg():
                 kwargs["temperature"] = t
             else:
@@ -430,7 +446,7 @@ class BatchClient(AgentClient):
         p: Dict[str, object] = {"model": self.model, "max_tokens": self.max_tokens, "messages": request["messages"]}
         if request.get("system"):
             p["system"] = request["system"]
-        if self.temperature is not None and not temperature_unsupported:
+        if self.temperature is not None and not temperature_unsupported and accepts_temperature(self.model):
             p["temperature"] = self.temperature
         return p
 

@@ -7,7 +7,7 @@ llm:                                   # the language model behind every agent (
                                        # design agent, coverage judge, clustering workers)
   provider: anthropic                  # anthropic | openai  (openai = any OpenAI-compatible endpoint, see base_url)
   model: claude-fable-5                # API identifier of the model
-  temperature: 0.5                     # sampling temperature; ignored with a warning if the model's API does not accept it
+  temperature: 0.5                     # sampling temperature; not sent to models that reject it (Fable 5.x, Opus 4.7+, ...: model default)
   max_tokens: 16000                    # reply budget per call (a CIF of 100 atoms needs several thousand tokens)
   api_key_env: ANTHROPIC_API_KEY       # environment variable holding the API key (never written in this file)
   # base_url: http://localhost:8000/v1 # provider openai only: endpoint of a self-hosted / third-party server
