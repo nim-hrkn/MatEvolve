@@ -44,7 +44,10 @@ standardizer, coverage); most structures are accepted in 1–3 attempts.
 - `<id>.txt` — the motif profile as kept in the database (`Composition:` + `Motif #k (name): paragraph`);
 - `profile.json` — the same profile as JSON (what the agents read); `rebuilt.cif` — `S'`;
 - `attempts.json` — every attempt with its coverage report and feedback; `summary.json` — `accepted`, `n_attempts`;
-- with `--xyz` (or `--xyz csm`) added to `$S`: `xyz/m<k>_<code>_<centre>_<shell>.xyz` (one cluster per motif and symmetry
+- `summary.json` also holds `input` (CIF SHA-256, reading tolerance, model: a folder with another input is not reused),
+  `coverage` (recall, precision) and `fidelity` (StructureMatcher, RMSD, whole-cell CShM); `<out>/run_conditions.json`
+  records commit, settings and commands. Remarks the standardizer appends go to `profile.json` `meta.standardizer_notes`.
+- with `--xyz` (or `--xyz csm`, or `--xyz all` for one cluster per matching site) added to `$S`: `xyz/m<k>_<code>_<centre>_<shell>.xyz` (one cluster per motif and symmetry
   orbit, cut from the original CIF), `xyz/index.json` (sites and the atom coverage of the cell) and `motif_summary.csv`;
   no model call, so the request / reply cycle is unchanged (`docs/MOTIF_ABBREVIATIONS.md`);
 - `<out>/conversations.jsonl` is not written by this transport; the exchange log is `<out>/llm/conversations.jsonl`.

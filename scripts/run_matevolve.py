@@ -533,10 +533,20 @@ def translate_cli(args) -> None:
         record_run_conditions(out, cfg, args)
         src = Path(args.cif)
         cifs = sorted(src.glob("*.cif")) if src.is_dir() else [src]
+        import hashlib
+        from matevolve.geometry import CIF_FRAC_TOLERANCE, read_cif
         for cif in cifs:
-            s = Structure.from_file(cif)
+            s = read_cif(cif)                 # coordinates as written in the file, full cell
             sdir = out / cif.stem
+            source = {"cif": cif.name, "cif_sha256": hashlib.sha256(cif.read_bytes()).hexdigest(),
+                      "cif_frac_tolerance": CIF_FRAC_TOLERANCE, "model": (cfg.get("llm") or {}).get("model")}
             if (sdir / "summary.json").is_file():
+                old = json.loads((sdir / "summary.json").read_text()).get("input")
+                if old != source:
+                    # a result of another input file, reading rule or model: neither reused silently nor overwritten
+                    print(f"{cif.stem}: NOT REUSED, NOT OVERWRITTEN -- {sdir} holds a result for a different input "
+                          f"(recorded {old}, now {source}); move that folder away or use another --out")
+                    continue
                 print(f"{cif.stem}: done earlier -> {sdir}")
                 if xyz and not (sdir / "xyz" / "index.json").is_file():
                     export_motif_xyz(sdir, cif, xyz)
@@ -550,6 +560,13 @@ def translate_cli(args) -> None:
                     break
                 continue
             res.save(sdir)
+            sfile = sdir / "summary.json"
+            summary = json.loads(sfile.read_text())
+            summary["input"] = source
+            last = res.attempts[-1].coverage if res.attempts else None
+            if last is not None:              # the numbers behind the verdict (motif-by-motif judgements are the model's)
+                summary["coverage"] = {"recall": last.get("recall"), "precision": last.get("precision")}
+            sfile.write_text(json.dumps(summary, indent=1))
             line = f"{cif.stem}: accepted={res.accepted} attempts={len(res.attempts)}"
             if res.profile is not None:
                 (sdir / f"{cif.stem}.txt").write_text(profile_to_txt(res.profile), encoding="utf-8")

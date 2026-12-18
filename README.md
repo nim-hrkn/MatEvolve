@@ -444,6 +444,50 @@ again by the next `batch`; if the model's API rejects `temperature`, the request
 Needs API credentials (`ant auth login`, or `llm.api_key_env`); `--out` instead of `--run` for `structure-translate` /
 `motif-translate` outputs.
 
+### 5.2 Structure Translate of many files: clusters, checks, tables, cost
+
+`structure-translate` on a folder of CIFs writes one result folder per structure. The additions below make no model
+call and change neither the profile nor the verdict.
+
+```bash
+python scripts/run_matevolve.py structure-translate --config configs/batch_run.yaml --cif cifs/ --out runs/st --xyz all
+python scripts/collect_motif_results.py --root runs/st --cifs cifs/     # annotation_status.csv, motif_summary_all.csv
+python scripts/run_matevolve.py cost --run runs/st --by chain           # tokens and cost per structure
+```
+
+- **Input.** A CIF is read with its coordinates as written and its full cell (`geometry.read_cif`:
+  `frac_tolerance = 0`, no primitive reduction). `summary.json` records the input (`input`: file name, SHA-256,
+  tolerance, model). A result folder whose record differs from the current input is neither reused nor overwritten;
+  a matching one is skipped, so a run can be extended by adding files to the folder and repeating the command.
+- **Whole-cell fidelity** (`summary.json`, `fidelity`): StructureMatcher verdict, RMSD and CShM of the rebuilt
+  structure against the original. CShM follows Eq. S5 of the SI (S4.2) with translation, rotation and uniform
+  scaling minimized; the atom correspondence is the one of StructureMatcher, not a separate minimization as in
+  cosymlib. `coverage` holds recall and precision of the accepted (or last) attempt; the motif-by-motif judgements
+  behind them are the model's. None of the fidelity numbers enters the acceptance rule.
+- **`--xyz [plain|csm|all]`** runs `scripts/motif_xyz.py` on each result: clusters cut from the original CIF for
+  the motifs whose text names a centre, a coordination number and a shell. `plain`: one XYZ per motif and symmetry
+  orbit; `csm`: also the ChemEnv continuous symmetry measure (CN ≤ 13); `all`: one XYZ and one row per matching site.
+  It writes `xyz/*.xyz`, `xyz/index.json` and `motif_summary.csv`, and adds `xyz_coverage` to `summary.json`.
+  - `index.json` → `occurrences`: every matching site with its orbit (`orbit_id` = lowest site index of the spglib
+    orbit, symprec 0.1 Å), the orbit representative and its file, and the shell atoms as cell-site indices
+    (0-based, order of the CIF) with their periodic images, in the order of the XYZ file.
+  - `match_score` ≠ 0: the shell cut at the site differs from the shell the text states (the cut follows the text's
+    counts, so a wrong coordination number in the text selects a wrong site). `shell_rule = element_filtered`: only
+    the elements the text names were counted, nearer atoms of other elements are left out; no ChemEnv value is
+    given and the coverage is also reported without these motifs. `cn_cuts_tie` / `cn_tie_check`: the stated
+    coordination number stops inside a set of neighbours at the same distance at some site of the centre element.
+  - `xyz_coverage`: how many atoms of the cell are a centre, and a centre or a shell atom, of some exported motif.
+    It says how much of the cell the clusters reach, not that each description is right.
+- **Notes of the standardizer.** If the model appends remarks after its last paragraph ("Notes on choices ..."),
+  they are stored in `profile.json` → `meta.standardizer_notes` and are not part of any motif description.
+- **`run_conditions.json`** (in the output folder): commit, model, settings, tolerances, package versions and every
+  distinct command run on the folder.
+- **Cost.** Providers `anthropic` and `batch` append the token usage of every billed response to `usage.jsonl`;
+  `cost` prices it (`matevolve/usage.py`, list prices with their date; a model without a price is reported as
+  `n/a`, never an error; `--price-in/--price-out` override). `temperature` is not sent to models that reject it.
+
+Abbreviations used in file names and tables: `docs/MOTIF_ABBREVIATIONS.md`. All files: `docs/FOLDER_LAYOUT.md`.
+
 ---
 
 ## 6. Repository layout
@@ -454,12 +498,12 @@ Needs API credentials (`ant auth login`, or `llm.api_key_env`); `--out` instead 
 | `skills/` | the four skills (`SKILL.md` each; `matevolve-cluster` with worker prompts in `references/` and its tool `scripts/cluster_tools.py`), `README.md` (exchange mechanism), `references/worker_prompt.md` |
 | `matevolve/llm.py`, `dummy_llm.py` | `AnthropicClient`, `OpenAICompatibleClient`, `AgentClient` (file exchange), logging / scripted clients; `DummyClient` (smoke test) |
 | `matevolve/profile.py` | `MotifProfile`, `DesignConcept` |
-| `matevolve/geometry.py` | geometry report (neighbours ≤ 3.5 Å, Voronoi CN), CIF validity, StructureMatcher tolerances, M3GNet, primitive cell |
+| `matevolve/geometry.py` | geometry report (neighbours ≤ 3.5 Å, Voronoi CN), CIF reading and validity, StructureMatcher tolerances, RMSD, whole-cell CShM, M3GNet, primitive cell |
 | `matevolve/agents/` | `CIF2Text` (+ `Standardizer`), `Text2CIF`, `EvoOperator`, `CoverageJudge` |
 | `matevolve/translate.py` | `structure_translate`, `motif_translate` |
 | `matevolve/ers/` | Dempster–Shafer recommender: mass functions, substitutability, ranking, α grid search |
 | `matevolve/database.py`, `dft_io.py`, `loop.py` | the pool; DFT hand-off; the generation loop (`init` → `generate` → `rank` → `update`, `score`) |
-| `scripts/` | `run_matevolve.py`, `fetch_database.py`, `install_skills.py`, `smoke_test.sh`, `dummy_dft.py` |
+| `scripts/` | `run_matevolve.py`, `fetch_database.py`, `install_skills.py`, `smoke_test.sh`, `dummy_dft.py`, `motif_xyz.py` (clusters of the motifs), `collect_motif_results.py` (tables over many structures) |
 | `examples/` | `components_demo.py` (translate → crossover → realize), `ers_demo.py` (recommender, no model calls) |
 | `configs/` | `magnet_run.yaml` (reported run), `agent_run.yaml` (skills), `smoke_run.yaml` (dummy model) |
 | `environment.yml`, `pyproject.toml` | conda environment / package definition |

@@ -271,6 +271,14 @@ from your external evaluation; without them the report says so.
   [--by chain agent step model mode batch] [--price-in X --price-out Y]` prints tokens and USD per structure / agent
   (`load`, `summarize`, `format_report`) from the price table `PRICES` (list prices, batch at half price; keep it up
   to date by hand). The agent transport makes no API call and records nothing. Not part of any prompt.
+- Structure Translate on files (`run_matevolve.py structure-translate`, README 5.2), all without a model call:
+  `geometry.read_cif` (coordinates as written, `frac_tolerance = 0`, full cell); `geometry.rmsd` / `geometry.cshm`
+  (whole-cell fidelity in `summary.json`; CShM = Eq. S5 of the SI with the StructureMatcher correspondence; not an
+  acceptance criterion); `Standardizer.parse_with_notes` (remarks appended after the last paragraph go to
+  `profile.meta["standardizer_notes"]`, never into a motif description or a later prompt);
+  `record_run_conditions` (`run_conditions.json`); `scripts/motif_xyz.py` (`--xyz plain|csm|all`: clusters, per-site
+  occurrences with shell sites and periodic images, orbits, `shell_rule`, `cn_tie_check`, atom coverage);
+  `scripts/collect_motif_results.py` (`annotation_status.csv`, `motif_summary_all.csv`).
 - `dummy_llm.DummyClient` — `llm.provider: dummy`: well-formed placeholder replies built from the request, for the
   smoke test only (README 1.4).
 

@@ -219,8 +219,8 @@ def _shell_at_cn(nbrs: Sequence[tuple], cn: int, tol: float) -> List[tuple]:
     return out
 
 
-def match_sites(structure: Structure, spec: MotifSpec, cutoff: float, tol: float) -> List[ShellMatch]:
-    all_nbrs = structure.get_all_neighbors(cutoff)
+def _shell_spec(spec: MotifSpec) -> Tuple[Dict[str, int], List[int], Optional[str], Optional[set]]:
+    """(target composition, CN candidates, element the shell is restricted to, elements it is restricted to)."""
     target = dict(spec.shell)
     cn_candidates: List[int]
     if spec.cn_min is not None:
@@ -233,16 +233,61 @@ def match_sites(structure: Structure, spec: MotifSpec, cutoff: float, tol: float
         target = {spec.pure_shell_el: cn_candidates[0]}
     restrict = spec.pure_shell_el if (spec.pure_shell_el and len(target) == 1) else None
     allowed = set(spec.shell_els) if (not target and spec.shell_els) else None   # elements named, counts not given
+    return target, cn_candidates, restrict, allowed
+
+
+def shell_rule(structure: Structure, spec: MotifSpec) -> str:
+    """'nearest': the shell is the nearest neighbours of the centre.  'element_filtered': only the elements the
+    text names were considered and the cell holds other elements, so nearer atoms may be left out (not a
+    coordination shell: a neighbour relation within a sublattice)."""
+    _, _, restrict, allowed = _shell_spec(spec)
+    kept = {restrict} if restrict else allowed
+    if not kept:
+        return "nearest"
+    return "element_filtered" if {site.specie.symbol for site in structure} - set(kept) else "nearest"
+
+
+def _neighbours(all_nbrs, i: int, restrict: Optional[str], allowed: Optional[set]) -> List[tuple]:
+    nbrs = sorted(((n.specie.symbol, np.array(n.coords), float(n.nn_distance), int(n.index), [int(x) for x in n.image])
+                   for n in all_nbrs[i]), key=lambda t: t[2])
+    if restrict:
+        nbrs = [t for t in nbrs if t[0] == restrict]
+    if allowed:
+        nbrs = [t for t in nbrs if t[0] in allowed]
+    return nbrs
+
+
+def cn_tie_check(structure: Structure, spec: MotifSpec, cutoff: float, tol: float) -> Dict[int, Tuple[Optional[float], bool]]:
+    """For every site of the centre element: (gap, tie) at the coordination number the text states.
+
+    gap = distance of neighbour CN+1 minus distance of neighbour CN (Angstrom); tie = the gap is within the tie
+    tolerance, i.e. the stated CN stops in the middle of a set of neighbours at the same distance, so no shell of
+    that size is geometrically defined at the site.  Independent of which sites the motif was matched to.
+    """
+    _, cn_candidates, restrict, allowed = _shell_spec(spec)
+    cn = cn_candidates[0]
+    all_nbrs = structure.get_all_neighbors(cutoff)
+    out: Dict[int, Tuple[Optional[float], bool]] = {}
+    for i, site in enumerate(structure):
+        if site.specie.symbol != spec.centre:
+            continue
+        nbrs = _neighbours(all_nbrs, i, restrict, allowed)
+        if cn <= 0 or cn >= len(nbrs):
+            out[i] = (None, False)
+            continue
+        gap = nbrs[cn][2] - nbrs[cn - 1][2]
+        out[i] = (round(gap, 4), bool(gap <= max(tol, 0.02 * nbrs[cn - 1][2])))
+    return out
+
+
+def match_sites(structure: Structure, spec: MotifSpec, cutoff: float, tol: float) -> List[ShellMatch]:
+    all_nbrs = structure.get_all_neighbors(cutoff)
+    target, cn_candidates, restrict, allowed = _shell_spec(spec)
     matches: List[ShellMatch] = []
     for i, site in enumerate(structure):
         if site.specie.symbol != spec.centre:
             continue
-        nbrs = sorted(((n.specie.symbol, np.array(n.coords), float(n.nn_distance), int(n.index), [int(x) for x in n.image])
-                       for n in all_nbrs[i]), key=lambda t: t[2])
-        if restrict:
-            nbrs = [t for t in nbrs if t[0] == restrict]
-        if allowed:
-            nbrs = [t for t in nbrs if t[0] in allowed]
+        nbrs = _neighbours(all_nbrs, i, restrict, allowed)
         best: Optional[ShellMatch] = None
         for cn in cn_candidates:
             shell = _shell_at_cn(nbrs, cn, tol)
@@ -370,7 +415,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     source = str(profile.get("source") or pfile.parent.name)
     entry_id = source.split(":")[0]
     cif = resolve_cif(Path(args.cif), entry_id)
-    structure = Structure.from_file(str(cif))
+    from matevolve.geometry import CIF_FRAC_TOLERANCE, read_cif
+    structure = read_cif(cif)
     out = Path(args.out) if args.out else pfile.parent / "xyz"
     out.mkdir(parents=True, exist_ok=True)
     orbits = symmetry_orbits(structure, args.symprec)
@@ -381,6 +427,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     cov_shells: Dict[str, List[int]] = {}
     occurrences: List[dict] = []            # every matching site of every motif, whatever is exported as XYZ
     mismatch_motifs: List[str] = []
+    filtered_motifs: List[str] = []         # motifs whose shell is restricted to the elements the text names
+    cn_tie: Dict[str, dict] = {}            # motifs whose stated CN cuts a set of equidistant neighbours at some site
     for motif in profile.get("motifs", []):
         spec = parse_motif(motif)
         base = {"entry_id": entry_id, "motif_id": spec.motif_id, "motif_name": spec.name, "kind": spec.kind or "",
@@ -396,6 +444,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rows.append({**base, "motif_file": "", "shell_found": "", "CN": "", "n_occurrences": 0, "n_orbits": 0,
                          "match_score": "", "centre_site": "", "orbit_id": "", "orbit_representative_site": "", "chemenv_geometry": "", "csm": "", "note": "no site of the centre element"})
             continue
+        rule = shell_rule(structure, spec)
+        ties = cn_tie_check(structure, spec, args.cutoff, args.tol)
+        tie_sites = sorted(i for i, (_, t) in ties.items() if t)
+        if tie_sites:
+            cn_tie[spec.motif_id] = {"cn_text": _shell_spec(spec)[1][0], "centre_element": spec.centre,
+                                     "sites_where_cn_cuts_tie": tie_sites,
+                                     "n_sites_of_centre_element": len(ties)}
+        if rule == "element_filtered":
+            filtered_motifs.append(spec.motif_id)
         for m in matches:
             m.orbit = orbits[m.site]
             cov_centres.setdefault(spec.motif_id, []).append(m.site)
@@ -408,30 +465,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             counts[key] += 1
             reps.setdefault(key, m)
             orbit_rep.setdefault(m.orbit, m.site)
-        n_orbits = len(reps)
+        n_files = len(reps)
+        n_orbits = len(orbit_rep)                      # symmetry orbits among the matching sites, whatever is exported
         if any(m.score for m in matches):
             mismatch_motifs.append(spec.motif_id)
         file_of: Dict[int, str] = {}         # centre site -> XYZ file written for it
+        pending_rows: List[Tuple[ShellMatch, int]] = []
         for k, (key, m) in enumerate(sorted(reps.items())):
-            suffix = "" if n_orbits == 1 else f"_{chr(ord('a') + k)}" if k < 26 else f"_{k}"
+            suffix = "" if n_files == 1 else f"_{chr(ord('a') + k)}" if k < 26 else f"_{k}"
             code = motif_code(spec, m.cn)
             fname = f"m{spec.motif_id}_{code}_{spec.centre}_{shell_string(m.composition)}{suffix}.xyz"
-            geom, csm = chemenv_csm(structure, m) if args.csm else (None, None)
+            # ChemEnv compares a coordination shell with ideal polyhedra: not meaningful for an element-filtered shell
+            geom, csm = chemenv_csm(structure, m) if (args.csm and rule == "nearest") else (None, None)
             comment = (f"{entry_id} motif {spec.motif_id} {code} '{spec.name}' | centre {spec.centre} site {m.site} "
                        f"frac ({', '.join(f'{x:.4f}' for x in structure[m.site].frac_coords)}) | shell {shell_string(m.composition)} CN {m.cn}"
                        + (f" | ChemEnv {geom} CSM {csm:.3f}" if csm is not None else "")
                        + (f" | score {m.score} (target {base['shell_text']})" if m.score else ""))
             write_xyz(out / fname, structure, m, comment)
             file_of[m.site] = fname
+            pending_rows.append((m, len(rows)))
             rows.append({**base, "abbrev": code, "motif_file": fname, "shell_found": shell_string(m.composition), "CN": m.cn,
                          "n_occurrences": counts[key] if args.all_sites else sum(1 for x in matches if x.orbit == key),
                          "n_orbits": n_orbits, "match_score": m.score, "centre_site": m.site,
                          "orbit_id": m.orbit, "orbit_representative_site": orbit_rep[m.orbit],
+                         "shell_rule": rule, "shell_gap_A": "" if ties[m.site][0] is None else ties[m.site][0],
+                         "cn_cuts_tie": ties[m.site][1],
                          "chemenv_geometry": geom or "", "csm": "" if csm is None else f"{csm:.3f}",
                          "note": ("shell composition differs from the text" if m.score else "")
                                  or ("shell counts not in the text: nearest CN neighbours" if (spec.shell_els and not spec.shell) else "")})
             index.append({"motif_id": spec.motif_id, "file": fname, "centre_site": m.site,
                           "neighbour_distances": [round(d, 4) for _, _, d in m.neighbours]})
+        for m, r in pending_rows:             # the XYZ of the orbit representative (the one kept in a reduced distribution)
+            rows[r]["representative_file"] = file_of.get(orbit_rep[m.orbit], "")
         for m in matches:                     # shell atoms in the order of the XYZ file (line 2 + k is shell atom k)
             occurrences.append({"motif_id": spec.motif_id, "centre_site": m.site, "orbit_id": m.orbit,
                                 "orbit_representative_site": orbit_rep[m.orbit],
@@ -439,11 +504,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 "shell_sites": list(m.shell_sites), "shell_images": [list(v) for v in m.shell_images],
                                 "shell_elements": [el for el, _, _ in m.neighbours],
                                 "shell_distances": [round(d, 4) for _, _, d in m.neighbours],
-                                "shell_found": shell_string(m.composition), "match_score": m.score})
+                                "shell_found": shell_string(m.composition), "match_score": m.score,
+                                "shell_rule": rule, "shell_gap_A": ties[m.site][0], "cn_cuts_tie": ties[m.site][1]})
 
     fields = ["entry_id", "motif_id", "abbrev", "motif_file", "motif_name", "kind", "centre_el", "CN_text", "shell_text", "archetype", "archetype_in_vocabulary",
               "shell_found", "CN", "n_occurrences", "n_orbits", "match_score", "centre_site", "orbit_id",
-              "orbit_representative_site", "chemenv_geometry", "csm", "note",
+              "orbit_representative_site", "representative_file", "shell_rule", "shell_gap_A", "cn_cuts_tie",
+              "chemenv_geometry", "csm", "note",
               "n_centre_sites", "n_sites_in_clusters", "n_sites_cell"]
     for r in rows:      # the motif's share of the cell: sites that are its centres / sites in its clusters (centre + shell)
         centres = set(cov_centres.get(r["motif_id"], []))
@@ -455,13 +522,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         w.writeheader()
         w.writerows(rows)
     cov = coverage_report(structure, cov_centres, cov_shells)
-    settings = {"site_index_base": 0, "site_order": "sites of the CIF as read by pymatgen Structure.from_file (defaults)",
+    cov2 = coverage_report(structure, {k: v for k, v in cov_centres.items() if k not in filtered_motifs},
+                           {k: v for k, v in cov_shells.items() if k not in filtered_motifs})
+    settings = {"site_index_base": 0, "site_order": "sites of the CIF as read by pymatgen CifParser.parse_structures(primitive=False)",
+                "cif_frac_tolerance": CIF_FRAC_TOLERANCE,
                 "cutoff_A": args.cutoff, "tie_tolerance_A": args.tol, "tie_tolerance_relative": 0.02,
                 "orbits": f"spglib equivalent_atoms, symprec {args.symprec} A; orbit_id = lowest site index of the orbit",
                 "xyz_per": "site" if args.all_sites else "orbit", "chemenv_csm": bool(args.csm),
                 "shell_images": "integer lattice translation of each shell atom relative to its cell site"}
     (out / "index.json").write_text(json.dumps({"entry_id": entry_id, "cif": cif.name, "cif_sha256": sha256_of(cif),
-                                                "settings": settings, "motifs": index, "occurrences": occurrences,
+                                                "settings": settings, "motifs": index, "occurrences": occurrences, "cn_tie_check": cn_tie,
                                                 "coverage": cov}, indent=1))
     # the structure's totals also go into the summary.json of Structure Translate, if this is such a folder
     # (the other keys are kept; the details per site stay in xyz/index.json)
@@ -474,7 +544,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                    "motifs_without_xyz": sorted(set(without), key=without.index),
                                    # the shell cut at a site differs from the shell the text states (see the note column)
                                    "motifs_shell_mismatch": mismatch_motifs,
-                                   "n_sites_shell_mismatch": sum(1 for o in occurrences if o["match_score"])}
+                                   "n_sites_shell_mismatch": sum(1 for o in occurrences if o["match_score"]),
+                                   # shells restricted to the elements the text names (nearer atoms of other elements left out)
+                                   "motifs_element_filtered": filtered_motifs,
+                                   "centre_nearest_shell_only": cov2["covered_as_centre"],
+                                   "centre_or_shell_nearest_shell_only": cov2["covered_as_centre_or_shell"],
+                                   # the CN of the text stops inside a set of equidistant neighbours at some site of the centre element
+                                   "motifs_cn_cuts_tie": sorted(cn_tie, key=lambda k: int(k) if k.isdigit() else 0)}
         sfile.write_text(json.dumps(summary, indent=1))
 
     print(f"{entry_id}: {len(structure)} sites, {len(profile.get('motifs', []))} motifs -> {out}")

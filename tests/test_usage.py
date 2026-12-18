@@ -175,3 +175,14 @@ def test_collect_motif_results(tmp_path):
     assert [(x["entry_id"], x["status"]) for x in rows] == [("s2", "accepted"), ("s3", "no result"), ("s10", "rejected")]
     assert rows[0]["cshm"] == "0.2" and rows[0]["n_motifs_without_xyz"] == "1" and rows[2]["n_attempts"] == "5"
     assert len(list(csv.DictReader((out / "motif_summary_all.csv").open()))) == 2
+
+
+def test_read_cif_keeps_the_coordinates_of_the_file(tmp_path):
+    from pymatgen.core import Lattice, Structure
+    from matevolve.geometry import read_cif
+
+    s = Structure(Lattice.hexagonal(5.0, 8.0), ["Y", "Co"], [[0.33331, 0.66669, 0.25], [0.0, 0.0, 0.0]])
+    f = tmp_path / "a.cif"
+    f.write_text(s.to(fmt="cif"))
+    assert abs(read_cif(f).frac_coords[0][0] - 0.33331) < 1e-7           # pymatgen's default would snap it to 1/3
+    assert abs(Structure.from_file(f).frac_coords[0][0] - 1 / 3) < 1e-7

@@ -132,6 +132,21 @@ def geometry_report(structure: Structure, cutoff: float = NEIGHBOR_CUTOFF, max_n
 # ---------------------------------------------------------------------------
 # CIF validity
 # ---------------------------------------------------------------------------
+CIF_FRAC_TOLERANCE = 0.0   # read_cif: keep the coordinates of the file (pymatgen's default 1e-4 snaps them to 1/3, 1/2, ...)
+
+
+def read_cif(path) -> Structure:
+    """The structure of a CIF file with its coordinates as written and its full cell (no primitive reduction)."""
+    from pymatgen.io.cif import CifParser
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        structures = CifParser(str(path), frac_tolerance=CIF_FRAC_TOLERANCE).parse_structures(primitive=False)
+    if not structures:
+        raise ValueError(f"{path}: no structure in the CIF")
+    return structures[0]
+
+
 def parse_cif(cif_text: str) -> Tuple[Optional[Structure], Optional[str]]:
     """Parse CIF text; return ``(structure, None)`` or ``(None, error)``."""
     if not cif_text or not cif_text.strip():

@@ -25,9 +25,10 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
-STATUS_FIELDS = ["entry_id", "status", "accepted", "n_attempts", "n_motifs", "structure_match", "rmsd_A", "cshm",
+STATUS_FIELDS = ["entry_id", "status", "accepted", "n_attempts", "n_motifs", "recall", "precision", "structure_match", "rmsd_A", "cshm",
                  "n_sites", "n_sites_centre", "n_sites_centre_or_shell", "n_sites_not_covered", "n_motifs_without_xyz",
-                 "n_motifs_shell_mismatch", "n_sites_shell_mismatch", "n_xyz_files", "cif_sha256"]
+                 "n_motifs_shell_mismatch", "n_sites_shell_mismatch", "n_motifs_element_filtered", "n_sites_centre_nearest_shell_only", "n_sites_centre_or_shell_nearest_shell_only",
+                 "n_motifs_cn_cuts_tie", "n_xyz_files", "model", "cif_sha256"]
 
 
 def natural_key(name: str) -> List[object]:
@@ -45,6 +46,12 @@ def status_row(sdir: Path) -> Dict[str, object]:
         n_motifs = len(json.loads(profile.read_text(encoding="utf-8")).get("motifs", []))
     return {"entry_id": sdir.name, "status": "accepted" if summary.get("accepted") else "rejected",
             "accepted": bool(summary.get("accepted")), "n_attempts": summary.get("n_attempts", ""), "n_motifs": n_motifs,
+            "recall": (summary.get("coverage") or {}).get("recall", ""), "precision": (summary.get("coverage") or {}).get("precision", ""),
+            "n_motifs_element_filtered": len(cov["motifs_element_filtered"]) if "motifs_element_filtered" in cov else "",
+            "n_sites_centre_nearest_shell_only": cov.get("centre_nearest_shell_only", ""),
+            "n_sites_centre_or_shell_nearest_shell_only": cov.get("centre_or_shell_nearest_shell_only", ""),
+            "n_motifs_cn_cuts_tie": len(cov["motifs_cn_cuts_tie"]) if "motifs_cn_cuts_tie" in cov else "",
+            "model": (summary.get("input") or {}).get("model", ""),
             "structure_match": fid.get("structure_match", ""), "rmsd_A": fid.get("rmsd_A", ""), "cshm": fid.get("cshm", ""),
             "n_sites": cov.get("n_sites", ""), "n_sites_centre": cov.get("centre", ""),
             "n_sites_centre_or_shell": cov.get("centre_or_shell", ""), "n_sites_not_covered": cov.get("not_covered", ""),
@@ -52,7 +59,8 @@ def status_row(sdir: Path) -> Dict[str, object]:
             "n_motifs_shell_mismatch": len(cov["motifs_shell_mismatch"]) if "motifs_shell_mismatch" in cov else "",
             "n_sites_shell_mismatch": cov.get("n_sites_shell_mismatch", ""),
             "n_xyz_files": len(list((sdir / "xyz").glob("*.xyz"))) if (sdir / "xyz").is_dir() else "",
-            "cif_sha256": json.loads(index.read_text(encoding="utf-8")).get("cif_sha256", "") if index.is_file() else ""}
+            "cif_sha256": (summary.get("input") or {}).get("cif_sha256", "")
+                          or (json.loads(index.read_text(encoding="utf-8")).get("cif_sha256", "") if index.is_file() else "")}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
