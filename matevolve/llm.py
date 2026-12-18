@@ -83,6 +83,14 @@ def _split_system(messages: Sequence[Message]):
     return "\n\n".join(system_parts), rest
 
 
+def message_hash(messages: Sequence[Message], attempt: int = 0) -> str:
+    """Identifier of a request: hash of its message sequence (and of ``attempt`` if non-zero)."""
+    payload = json.dumps([{"role": m["role"], "content": m["content"]} for m in messages], ensure_ascii=False)
+    if attempt:
+        payload += f"\n#attempt {int(attempt)}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+
+
 class EmptyReply(RuntimeError):
     """The model returned no text, or text cut off at the output budget; treated as a transient error and retried."""
 
@@ -160,6 +168,8 @@ class AnthropicClient(LLMClient):
         )
         if system:
             kwargs["system"] = system
+        if getattr(self, "effort", None):
+            kwargs["output_config"] = {"effort": self.effort}
         if t is not None and not self._temperature_unsupported and accepts_temperature(self.model):
             if self._supports_temperature_kwarg():
                 kwargs["temperature"] = t
@@ -277,7 +287,7 @@ class RecordingClient(LLMClient):
         system = next((m["content"] for m in messages if m["role"] == "system"), "")
         for u, used in spent:
             usage.record(self.usage_path, u, mode="api", model=self.model, step=self.step, chain=self.chain,
-                         agent=usage.agent_of(system), request=AgentClient.request_id(messages), used=used)
+                         agent=usage.agent_of(system), request=message_hash(messages), used=used)
 
     def complete(self, messages: Sequence[Message], temperature: Optional[float] = None) -> str:
         try:
@@ -333,11 +343,18 @@ class AgentClient(LLMClient):
         self.step = ""                      # label of the current step (set by the caller for the request files)
         self.chain = ""                     # label of the current chain (structure id / design step)
         self.requested: List[Path] = []     # requests raised during this process
+        self.id_by_attempt = False          # llm.request_id_by_attempt: the attempt number is part of the request id
+        self.attempt = 0                    # attempt of the translation loop in progress (set by the Translator)
 
-    @staticmethod
-    def request_id(messages: Sequence[Message]) -> str:
-        payload = json.dumps([{"role": m["role"], "content": m["content"]} for m in messages], ensure_ascii=False)
-        return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
+    def request_id(self, messages: Sequence[Message]) -> str:
+        """Hash of the message sequence; with ``id_by_attempt`` also of the attempt number.
+
+        Without it, an attempt whose messages equal those of an earlier attempt (same feedback, e.g. "the rebuilt
+        structure does not match the original" twice) replays the earlier reply instead of asking the model
+        again, so the attempt is not a new try.  With it, such an attempt is a new request, as in the API
+        version.  The attempt number is never part of a prompt; replay stays deterministic.
+        """
+        return message_hash(messages, self.attempt if self.id_by_attempt else 0)
 
     def complete(self, messages: Sequence[Message], temperature: Optional[float] = None) -> str:
         rid = self.request_id(messages)
@@ -413,9 +430,10 @@ class BatchClient(AgentClient):
     LEDGER = "batches.json"
 
     def __init__(self, exchange: Path, model: str = DEFAULT_MODEL, temperature: float = DEFAULT_TEMPERATURE,
-                 max_tokens: int = 16000, api_key: Optional[str] = None) -> None:
+                 max_tokens: int = 16000, api_key: Optional[str] = None, effort: Optional[str] = None) -> None:
         super().__init__(exchange, model, temperature)
         self.max_tokens = max_tokens
+        self.effort = effort                # output_config.effort (low | medium | high | xhigh | max); None: model default
         self.api_key = api_key
         self.ledger_path = self.exchange / self.LEDGER
         self.usage_path = self.exchange / usage.USAGE_FILE
@@ -481,6 +499,8 @@ class BatchClient(AgentClient):
             p["system"] = request["system"]
         if self.temperature is not None and not temperature_unsupported and accepts_temperature(self.model):
             p["temperature"] = self.temperature
+        if self.effort:
+            p["output_config"] = {"effort": self.effort}
         return p
 
     def submit(self) -> Optional[str]:
@@ -594,6 +614,8 @@ class LLMConfig:
     model: str = DEFAULT_MODEL
     temperature: float = DEFAULT_TEMPERATURE
     max_tokens: int = 16000
+    effort: Optional[str] = None         # Anthropic output_config.effort (low | medium | high | xhigh | max); None: model default
+    request_id_by_attempt: bool = False  # agent / batch: an attempt with the same messages as an earlier one is asked anew
     base_url: Optional[str] = None
     api_key_env: str = "ANTHROPIC_API_KEY"
     extra: Dict[str, object] = field(default_factory=dict)
@@ -601,13 +623,20 @@ class LLMConfig:
     def build(self) -> LLMClient:
         api_key = os.environ.get(self.api_key_env)
         if self.provider == "anthropic":
-            return AnthropicClient(self.model, self.temperature, self.max_tokens, api_key=api_key)
+            client = AnthropicClient(self.model, self.temperature, self.max_tokens, api_key=api_key)
+            client.effort = self.effort
+            return client
         if self.provider == "openai":
             return OpenAICompatibleClient(self.model, self.temperature, base_url=self.base_url, api_key=api_key, max_tokens=self.max_tokens)
         if self.provider == "agent":
-            return AgentClient(Path(self.exchange), self.model, self.temperature)
+            agent = AgentClient(Path(self.exchange), self.model, self.temperature)
+            agent.id_by_attempt = bool(self.request_id_by_attempt)
+            return agent
         if self.provider == "batch":
-            return BatchClient(Path(self.exchange), self.model, self.temperature, max_tokens=self.max_tokens, api_key=api_key)
+            batch = BatchClient(Path(self.exchange), self.model, self.temperature, max_tokens=self.max_tokens,
+                                api_key=api_key, effort=self.effort)
+            batch.id_by_attempt = bool(self.request_id_by_attempt)
+            return batch
         if self.provider == "dummy":
             from .dummy_llm import DummyClient
 
