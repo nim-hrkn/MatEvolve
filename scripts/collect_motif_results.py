@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 STATUS_FIELDS = ["entry_id", "status", "accepted", "n_attempts", "n_motifs", "recall", "precision", "structure_match", "rmsd_A", "cshm",
-                 "n_sites", "n_sites_centre", "n_sites_centre_or_shell", "n_sites_not_covered", "n_motifs_without_xyz",
+                 "n_sites_input", "n_sites", "n_sites_centre", "n_sites_centre_or_shell", "n_sites_not_covered", "n_motifs_without_xyz",
                  "n_motifs_shell_mismatch", "n_sites_shell_mismatch", "n_motifs_element_filtered", "n_sites_centre_nearest_shell_only", "n_sites_centre_or_shell_nearest_shell_only",
                  "n_motifs_cn_cuts_tie", "n_xyz_files", "model", "cif_sha256"]
 
@@ -53,6 +53,7 @@ def status_row(sdir: Path) -> Dict[str, object]:
             "n_motifs_cn_cuts_tie": len(cov["motifs_cn_cuts_tie"]) if "motifs_cn_cuts_tie" in cov else "",
             "model": (summary.get("input") or {}).get("model", ""),
             "structure_match": fid.get("structure_match", ""), "rmsd_A": fid.get("rmsd_A", ""), "cshm": fid.get("cshm", ""),
+            "n_sites_input": (summary.get("input") or {}).get("n_sites", ""),
             "n_sites": cov.get("n_sites", ""), "n_sites_centre": cov.get("centre", ""),
             "n_sites_centre_or_shell": cov.get("centre_or_shell", ""), "n_sites_not_covered": cov.get("not_covered", ""),
             "n_motifs_without_xyz": len(cov["motifs_without_xyz"]) if "motifs_without_xyz" in cov else "",

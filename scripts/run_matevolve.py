@@ -539,7 +539,8 @@ def translate_cli(args) -> None:
             s = read_cif(cif)                 # coordinates as written in the file, full cell
             sdir = out / cif.stem
             source = {"cif": cif.name, "cif_sha256": hashlib.sha256(cif.read_bytes()).hexdigest(),
-                      "cif_frac_tolerance": CIF_FRAC_TOLERANCE, "model": (cfg.get("llm") or {}).get("model")}
+                      "cif_frac_tolerance": CIF_FRAC_TOLERANCE, "model": (cfg.get("llm") or {}).get("model"),
+                      "n_sites": len(s), "formula": s.composition.formula}     # the cell handed to the model, unconverted
             if (sdir / "summary.json").is_file():
                 old = json.loads((sdir / "summary.json").read_text()).get("input")
                 if old != source:
